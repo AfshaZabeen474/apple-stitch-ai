@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-SAMPLE_DIR = Path(__file__).resolve().parents[2] / "static" / "sample_fabrics"
+from app.config import STATIC_DIR
+
+SAMPLE_DIR = STATIC_DIR / "sample_fabrics"
 
 
 @dataclass(frozen=True)

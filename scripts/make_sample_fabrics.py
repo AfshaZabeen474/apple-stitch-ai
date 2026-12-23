@@ -3,6 +3,13 @@
 Replace any file with a real photo of the shop roll (same file name) for better results.
 Run from the project root: python -m scripts.make_sample_fabrics
 """
+import sys
+from pathlib import Path
+
+project_root = Path(__file__).resolve().parent.parent
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
 import math
 import random
 
