@@ -29,23 +29,22 @@ def swatch(color: str, size: tuple[int, int] = (32, 24)) -> bytes:
     return buffer.getvalue()
 
 
-def structured_response(payload: dict) -> httpx.Response:
+def chat_response(payload: dict) -> httpx.Response:
     return httpx.Response(200, json={
-        "id": "resp_test",
-        "object": "response",
-        "status": "completed",
-        "output": [{
-            "id": "msg_test",
-            "type": "message",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+        "id": "chatcmpl_test",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "openai",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": json.dumps(payload)},
         }],
     })
 
 
 class WorkflowTest(unittest.IsolatedAsyncioTestCase):
-    async def run_workflow(self, *, pollinations_key: str | None, bad_mapping: bool = False):
+    async def run_workflow(self, *, pollinations_key: str, bad_mapping: bool = False):
         fabrics = [
             Fabric(id="fabric_1", image_data=prepare_swatch(swatch("blue")), user_hint="Velvet"),
             Fabric(id="fabric_2", image_data=prepare_swatch(swatch("gold"))),
@@ -89,24 +88,29 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal render_count
             body = await request.aread()
-            if request.url.path == "/v1/responses":
+            if request.url.host == "text.pollinations.ai":
+                self.assertEqual(request.url.path, "/openai/v1/chat/completions")
+                self.assertEqual(request.headers["authorization"], f"Bearer {pollinations_key}")
                 payload = json.loads(body)
-                self.assertFalse(payload["store"])
-                if payload["text"]["format"]["name"] == "FabricAnalysis":
-                    content = payload["input"][0]["content"]
+                self.assertEqual(payload["model"], "openai")
+                self.assertEqual(payload["response_format"], {"type": "json_object"})
+                system, user = payload["messages"]
+                if '"FabricAnalysis"' in system["content"]:
+                    content = user["content"]
                     self.assertEqual(len(content), 4)
                     for index, fabric in enumerate(fabrics):
                         self.assertEqual(json.loads(content[index * 2]["text"]), {
                             "id": fabric.id, "user_hint": fabric.user_hint,
                         })
-                        self.assertEqual(content[index * 2 + 1]["image_url"], fabric.image_data)
-                    return structured_response(observations)
+                        self.assertEqual(content[index * 2 + 1]["image_url"]["url"], fabric.image_data)
+                    return chat_response(observations)
 
-                self.assertEqual(json.loads(payload["input"]), {
+                self.assertIn('"StylistDrafts"', system["content"])
+                self.assertEqual(json.loads(user["content"]), {
                     "observations": observations["fabrics"],
                     "shopkeeper_hints": {"fabric_1": "Velvet", "fabric_2": ""},
                 })
-                return structured_response(drafts)
+                return chat_response(drafts)
 
             self.assertFalse(bad_mapping, "Invalid placement must stop before rendering.")
             prefix = "/prompt/"
@@ -115,11 +119,8 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dict(request.url.params), {
                 "width": "1024", "height": "1280", "model": "flux", "nologo": "true",
             })
-            self.assertEqual(
-                request.headers.get("authorization"), f"Bearer {pollinations_key}" if pollinations_key else None
-            )
-            if pollinations_key:
-                self.assertNotIn(pollinations_key, str(request.url))
+            self.assertEqual(request.headers.get("authorization"), f"Bearer {pollinations_key}")
+            self.assertNotIn(pollinations_key, str(request.url))
             prompt = request.url.path[len(prefix):]
 
             render_count += 1
@@ -133,20 +134,21 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Fabric placement: Velvet: Bodice; fabric 2: Dupatta.", prompt)
             return httpx.Response(200, content=rendered_photo, headers={"content-type": "image/png"})
 
-        settings = config.Settings("test-key", "gpt-4o", pollinations_key, "flux")
+        settings = config.Settings(pollinations_key, "openai", "flux")
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http, \
-                AsyncOpenAI(api_key="test-key", http_client=http, max_retries=0) as client:
+                AsyncOpenAI(
+                    base_url=config.TEXT_BASE_URL, api_key=pollinations_key, http_client=http, max_retries=0
+                ) as client:
             return await create_looks(client, http, settings, fabrics)
 
     async def test_parallel_renders_preserve_placement_and_partial_success(self):
-        for key in ("sk_test", None):
-            with self.subTest(pollinations_key=key), self.assertLogs("app.services.generator", "WARNING"):
-                looks = await self.run_workflow(pollinations_key=key)
-                self.assertEqual([look.concept.style_name for look in looks], ["A-line Anarkali", "Column Gown"])
-                self.assertEqual(looks[0].concept.fabric_mapping, {"fabric_1": "Bodice", "fabric_2": "Dupatta"})
-                self.assertEqual(looks[0].image, swatch("blue"))
-                self.assertIsNone(looks[1].image)
-                self.assertIn("busy or out of credits", looks[1].error or "")
+        with self.assertLogs("app.services.generator", "WARNING"):
+            looks = await self.run_workflow(pollinations_key="sk_test")
+        self.assertEqual([look.concept.style_name for look in looks], ["A-line Anarkali", "Column Gown"])
+        self.assertEqual(looks[0].concept.fabric_mapping, {"fabric_1": "Bodice", "fabric_2": "Dupatta"})
+        self.assertEqual(looks[0].image, swatch("blue"))
+        self.assertIsNone(looks[1].image)
+        self.assertIn("busy or out of credits", looks[1].error or "")
 
     def test_long_prompt_is_trimmed_but_keeps_placement(self):
         concept = Concept(
@@ -202,7 +204,7 @@ class UploadAndDisplayTest(unittest.TestCase):
     def test_api_key_prefers_secrets_then_environment(self):
         no_secrets_file = mock.Mock(get=mock.Mock(side_effect=FileNotFoundError))
         cases = (
-            ({"OPENAI_API_KEY": " sk-cloud "}, "sk-env", "sk-cloud"),
+            ({"POLLINATIONS_API_KEY": " sk-cloud "}, "sk-env", "sk-cloud"),
             (no_secrets_file, "sk-env", "sk-env"),
             (no_secrets_file, None, None),
         )
@@ -210,11 +212,22 @@ class UploadAndDisplayTest(unittest.TestCase):
             with self.subTest(expected=expected), mock.patch.dict(os.environ), \
                     mock.patch.object(config.st, "secrets", secrets), \
                     mock.patch.object(config, "load_dotenv"):
-                os.environ.pop("OPENAI_API_KEY", None)
+                os.environ.pop("POLLINATIONS_API_KEY", None)
                 if env_key:
-                    os.environ["OPENAI_API_KEY"] = env_key
-                self.assertEqual(config.load_config().openai_api_key, expected)
-                self.assertEqual(os.environ.get("OPENAI_API_KEY"), expected)
+                    os.environ["POLLINATIONS_API_KEY"] = env_key
+                self.assertEqual(config.load_config().pollinations_api_key, expected)
+                self.assertEqual(os.environ.get("POLLINATIONS_API_KEY"), expected)
+
+    def test_missing_pollinations_key_blocks_generation(self):
+        with mock.patch.dict(os.environ, {"POLLINATIONS_API_KEY": ""}), \
+                mock.patch.object(config, "load_dotenv"), \
+                mock.patch("app.services.pipeline.create_looks") as create_looks_mock:
+            app = AppTest.from_file(ENTRY, default_timeout=30).run()
+            app.button[0].click().run()
+            app.button[-1].click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual([e.value for e in app.error], [config.MISSING_KEY_MESSAGE])
+        create_looks_mock.assert_not_called()
 
     def test_demo_combo_submits_presets_and_offers_share_card(self):
         async def fake_create_looks(client, http, settings, fabrics):
@@ -229,7 +242,7 @@ class UploadAndDisplayTest(unittest.TestCase):
                 RenderedConcept(concept.model_copy(update={"style_name": "Gown"}), None, "Render failed."),
             ]
 
-        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
+        with mock.patch.dict(os.environ, {"POLLINATIONS_API_KEY": "test-key"}), \
                 mock.patch("app.services.pipeline.create_looks", fake_create_looks):
             app = AppTest.from_file(ENTRY, default_timeout=30).run()
             app.button[0].click().run()

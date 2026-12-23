@@ -12,7 +12,7 @@ py -m venv .venv
 Copy-Item .env.example .env
 ```
 
-Set `OPENAI_API_KEY` in `.env`, using an OpenAI project with billing and access to GPT-4o. Set `POLLINATIONS_API_KEY` to a key from [enter.pollinations.ai](https://enter.pollinations.ai) for reliable image generation (see below). Then start the app:
+Set `POLLINATIONS_API_KEY` in `.env` to a key from [enter.pollinations.ai](https://enter.pollinations.ai). The app needs no OpenAI account. Then start the app:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m streamlit run app\main.py --server.address 127.0.0.1
@@ -25,22 +25,21 @@ Open the localhost URL printed by Streamlit.
 Set **Main file path** to `app/main.py` and choose Python 3.11 or newer. Under **Settings → Secrets**, add:
 
 ```toml
-OPENAI_API_KEY = "sk-..."
 POLLINATIONS_API_KEY = "sk_..."
 ```
 
-The app reads `OPENAI_API_KEY`, `OPENAI_STYLIST_MODEL`, `POLLINATIONS_API_KEY`, and `POLLINATIONS_MODEL` from Streamlit secrets first, then from environment variables or the local `.env` file.
+The app reads `POLLINATIONS_API_KEY`, `POLLINATIONS_TEXT_MODEL`, and `POLLINATIONS_MODEL` from Streamlit secrets first, then from environment variables or the local `.env` file. Without `POLLINATIONS_API_KEY`, the app shows an error and does not generate. The free Pollinations tier can't analyze photos (16,000-character request limit) and allows only one reply every 45 seconds per network, so it can't complete the analyze-then-style flow.
 
-`gpt-4o` handles analysis and styling (two OpenAI calls per submission, which incur charges). Pollinations.ai renders the looks with `flux` (FLUX.1 schnell) by default, at 1024×1280.
+Each submission makes two text calls and two or three image calls, all to Pollinations.ai:
 
-Every look is requested from `https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1280&model=flux&nologo=true`, all at the same time.
+- **Analysis and styling:** sent to Pollinations' OpenAI-compatible endpoint, `https://text.pollinations.ai/openai/v1`, using the `openai` model by default (`POLLINATIONS_TEXT_MODEL`). The analysis call includes the swatch photos, so the model must accept image input. Replies are requested in JSON mode and validated by the app.
+- **Images:** every look is requested from `https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1280&model=flux&nologo=true`, all at the same time.
 
-- **With `POLLINATIONS_API_KEY`:** the key is sent only in an `Authorization: Bearer` header, never in the URL.
-- **Without a key:** the same URL is called anonymously. That tier allows about one image every 45 seconds per IP address (shared on Streamlit Cloud) and may scale images down, so usually only one of the two or three looks renders. The other looks still show their styling cards with a "busy" note.
+In both cases the key is sent only in an `Authorization: Bearer` header, never in the URL.
 
 ## What leaves the app
 
-The app accepts JPEG, PNG, and WebP still photos (up to 10 MB and 24 megapixels each). It resizes them and removes image metadata before sending them to OpenAI with their labels for analysis. Pollinations receives only the text outfit description and fabric placement, never the swatch photos. Because of that, generated looks follow the described colors and motifs rather than reproducing the exact print. The app does not save generated previews to disk. This prototype is intended for local use and does not include sign-in.
+The app accepts JPEG, PNG, and WebP still photos (up to 10 MB and 24 megapixels each). It resizes them and removes image metadata before sending them to Pollinations.ai with their labels for analysis. The image service receives only the text outfit description and fabric placement, never the swatch photos. Because of that, generated looks follow the described colors and motifs rather than reproducing the exact print. The app does not save generated previews to disk. This prototype is intended for local use and does not include sign-in.
 
 Use well-lit close-ups that show the motif and border, and add labels when material or drape matters. Outputs are design illustrations, not color proofs or cutting plans.
 
@@ -58,4 +57,4 @@ Every rendered look has a **Save for WhatsApp** button. It downloads a 1080×135
 & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests use synthetic swatches and mocked OpenAI and Pollinations responses; no key, network, or charges are required. They confirm that renders run concurrently, that the keyed and free Pollinations endpoints are called correctly (key in the header only), that fabric placement reaches each image prompt, that a failed render still leaves the other looks visible, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors and motifs are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.
+The tests use synthetic swatches and mocked Pollinations responses; no key, network, or charges are required. They confirm that analysis and styling go to the Pollinations text endpoint in JSON mode, that renders run concurrently with the key in the header only, that fabric placement reaches each image prompt, that a failed render still leaves the other looks visible, that a missing key blocks generation, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors and motifs are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.

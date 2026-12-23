@@ -4,23 +4,23 @@ from openai import AsyncOpenAI
 
 from app.config import load_prompt
 from app.schemas import Concept, Fabric, FabricAnalysis, PipelineError, StylistDrafts
+from app.services.text_llm import complete_json
 
 
 async def style_fabrics(
     client: AsyncOpenAI, model: str, fabrics: list[Fabric], analysis: FabricAnalysis
 ) -> list[Concept]:
-    response = await client.responses.parse(
-        model=model,
-        instructions=load_prompt("stylist_engine.txt"),
-        input=json.dumps({
+    drafts = await complete_json(
+        client,
+        model,
+        load_prompt("stylist_engine.txt"),
+        json.dumps({
             "observations": analysis.model_dump(mode="json")["fabrics"],
             "shopkeeper_hints": {fabric.id: fabric.user_hint for fabric in fabrics},
         }),
-        text_format=StylistDrafts,
-        store=False,
+        StylistDrafts,
     )
-    drafts = response.output_parsed
-    if drafts is None or not 2 <= len(drafts.concepts) <= 3:
+    if not 2 <= len(drafts.concepts) <= 3:
         raise PipelineError("The stylist did not return 2 or 3 outfit concepts.")
 
     expected_ids = sorted(fabric.id for fabric in fabrics)

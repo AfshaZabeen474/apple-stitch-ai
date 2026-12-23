@@ -1,35 +1,27 @@
 import json
+from typing import Any
 
 from openai import AsyncOpenAI
-from openai.types.responses import ResponseInputContentParam
 
 from app.config import load_prompt
 from app.schemas import Fabric, FabricAnalysis, PipelineError
+from app.services.text_llm import complete_json
 
 
 async def analyze_fabrics(
     client: AsyncOpenAI, model: str, fabrics: list[Fabric]
 ) -> FabricAnalysis:
-    content: list[ResponseInputContentParam] = []
+    content: list[dict[str, Any]] = []
     for fabric in fabrics:
         content.extend([
             {
-                "type": "input_text",
+                "type": "text",
                 "text": json.dumps({"id": fabric.id, "user_hint": fabric.user_hint}),
             },
-            {"type": "input_image", "image_url": fabric.image_data, "detail": "high"},
+            {"type": "image_url", "image_url": {"url": fabric.image_data, "detail": "high"}},
         ])
 
-    response = await client.responses.parse(
-        model=model,
-        instructions=load_prompt("fabric_analysis.txt"),
-        input=[{"role": "user", "content": content}],
-        text_format=FabricAnalysis,
-        store=False,
-    )
-    analysis = response.output_parsed
-    if analysis is None:
-        raise PipelineError("Fabric analysis returned no usable observations.")
+    analysis = await complete_json(client, model, load_prompt("fabric_analysis.txt"), content, FabricAnalysis)
     if sorted(item.id for item in analysis.fabrics) != sorted(f.id for f in fabrics):
         raise PipelineError("Fabric analysis did not match the uploaded swatches.")
     return analysis

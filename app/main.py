@@ -16,7 +16,7 @@ import streamlit as st
 from openai import APIError, AsyncOpenAI
 from pydantic import ValidationError
 
-from app.config import MAX_FABRICS, MAX_UPLOAD_MB, Settings, load_config
+from app.config import MAX_FABRICS, MAX_UPLOAD_MB, MISSING_KEY_MESSAGE, TEXT_BASE_URL, Settings, load_config
 from app.schemas import Fabric, PipelineError, RenderedConcept
 from app.services.pipeline import create_looks
 from app.utils.image_helpers import prepare_swatch
@@ -34,7 +34,9 @@ def load_combo(slugs: tuple[str, ...]) -> None:
 
 async def generate_looks(settings: Settings, fabrics: list[Fabric]) -> list[RenderedConcept]:
     async with (
-        AsyncOpenAI(api_key=settings.openai_api_key, timeout=180.0, max_retries=0) as client,
+        AsyncOpenAI(
+            base_url=TEXT_BASE_URL, api_key=settings.pollinations_api_key or "dummy", timeout=180.0, max_retries=0
+        ) as client,
         httpx.AsyncClient(follow_redirects=True) as http,
     ):
         return await create_looks(client, http, settings, fabrics)
@@ -78,9 +80,8 @@ def main() -> None:
                 )
                 slots.append((index, photo, preset, hint.strip()))
         st.caption(
-            "An uploaded photo takes priority over a shop roll. Submitting sends the swatch photos "
-            "and labels to OpenAI, and text outfit descriptions to Pollinations.ai for rendering. "
-            "Upload fabric photos only."
+            "An uploaded photo takes priority over a shop roll. Submitting sends the swatch photos, "
+            "labels, and outfit descriptions to Pollinations.ai. Upload fabric photos only."
         )
         submitted = st.form_submit_button("Style My Fabric", type="primary", width="stretch")
 
@@ -112,17 +113,9 @@ def main() -> None:
         return
 
     settings = load_config()
-    if not settings.openai_api_key:
-        st.error(
-            "OPENAI_API_KEY is not set. Add it to the app's Secrets on Streamlit Cloud, "
-            "or to the local .env file, before generating looks."
-        )
-        return
     if not settings.pollinations_api_key:
-        st.info(
-            "No POLLINATIONS_API_KEY is set, so images use the free Pollinations tier, which renders "
-            "one image at a time. Some looks may show only their styling notes."
-        )
+        st.error(MISSING_KEY_MESSAGE)
+        return
 
     try:
         with st.spinner("Analyzing fabrics and rendering your looks. This can take a few minutes."):
@@ -131,11 +124,17 @@ def main() -> None:
         st.error(f"{exc} Try again with clear swatch photos.")
         return
     except APIError as exc:
-        logger.warning("Styling request failed (%s).", type(exc).__name__)
-        st.error("OpenAI could not complete the styling request. Check model access and billing, then retry.")
+        status = getattr(exc, "status_code", None)
+        logger.warning("Styling request failed (%s, HTTP %s).", type(exc).__name__, status)
+        if status in (401, 403):
+            st.error("Pollinations rejected the API key. Check POLLINATIONS_API_KEY, then retry.")
+        elif status in (402, 429):
+            st.error("Pollinations is busy or the key is out of credits. Wait a minute, then retry.")
+        else:
+            st.error("Pollinations could not complete the styling request. Please retry.")
         return
     except ValidationError:
-        logger.warning("OpenAI returned an invalid structured styling response.")
+        logger.warning("Pollinations returned an invalid styling response.")
         st.error("The styling response was incomplete. Please try again.")
         return
 

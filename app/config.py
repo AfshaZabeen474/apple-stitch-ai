@@ -24,23 +24,28 @@ def _setting(name: str) -> str | None:
     return str(value).strip() if value and str(value).strip() else None
 
 
+TEXT_BASE_URL = "https://text.pollinations.ai/openai/v1"
+MISSING_KEY_MESSAGE = (
+    "POLLINATIONS_API_KEY is not set. Add it to the app's Secrets on Streamlit Cloud, "
+    "or to the local .env file, before generating looks."
+)
+
+
 @dataclass(frozen=True)
 class Settings:
-    openai_api_key: str | None
-    stylist_model: str
     pollinations_api_key: str | None
+    text_model: str
     image_model: str
 
 
 def load_config() -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
-    api_key = _setting("OPENAI_API_KEY")
+    api_key = _setting("POLLINATIONS_API_KEY")
     if api_key:
-        os.environ["OPENAI_API_KEY"] = api_key
+        os.environ["POLLINATIONS_API_KEY"] = api_key
     return Settings(
-        openai_api_key=api_key,
-        stylist_model=_setting("OPENAI_STYLIST_MODEL") or "gpt-4o",
-        pollinations_api_key=_setting("POLLINATIONS_API_KEY"),
+        pollinations_api_key=api_key,
+        text_model=_setting("POLLINATIONS_TEXT_MODEL") or "openai",
         image_model=_setting("POLLINATIONS_MODEL") or "flux",
     )
 

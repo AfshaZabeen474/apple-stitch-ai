@@ -15,8 +15,8 @@ async def create_looks(
     if not 1 <= len(fabrics) <= MAX_FABRICS or [f.id for f in fabrics] != expected_ids:
         raise PipelineError("Provide 1 to 3 swatches with consecutive fabric IDs.")
 
-    analysis = await analyze_fabrics(client, settings.stylist_model, fabrics)
-    concepts = await style_fabrics(client, settings.stylist_model, fabrics, analysis)
+    analysis = await analyze_fabrics(client, settings.text_model, fabrics)
+    concepts = await style_fabrics(client, settings.text_model, fabrics, analysis)
     return await render_concepts(
         http, fabrics, concepts, api_key=settings.pollinations_api_key, model=settings.image_model
     )
