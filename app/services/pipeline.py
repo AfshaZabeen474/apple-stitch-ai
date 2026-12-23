@@ -18,5 +18,5 @@ async def create_looks(
     analysis = await analyze_fabrics(client, settings.text_model, fabrics)
     concepts = await style_fabrics(client, settings.text_model, fabrics, analysis)
     return await render_concepts(
-        http, fabrics, concepts, api_key=settings.pollinations_api_key, model=settings.image_model
+        http, fabrics, concepts, api_key=settings.api_key, model=settings.image_model
     )

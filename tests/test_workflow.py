@@ -215,7 +215,7 @@ class UploadAndDisplayTest(unittest.TestCase):
                 os.environ.pop("POLLINATIONS_API_KEY", None)
                 if env_key:
                     os.environ["POLLINATIONS_API_KEY"] = env_key
-                self.assertEqual(config.load_config().pollinations_api_key, expected)
+                self.assertEqual(config.load_config().api_key, expected)
                 self.assertEqual(os.environ.get("POLLINATIONS_API_KEY"), expected)
 
     def test_missing_pollinations_key_blocks_generation(self):

@@ -35,7 +35,7 @@ def load_combo(slugs: tuple[str, ...]) -> None:
 async def generate_looks(settings: Settings, fabrics: list[Fabric]) -> list[RenderedConcept]:
     async with (
         AsyncOpenAI(
-            base_url=TEXT_BASE_URL, api_key=settings.pollinations_api_key or "dummy", timeout=180.0, max_retries=0
+            base_url=TEXT_BASE_URL, api_key=settings.api_key or "dummy", timeout=180.0, max_retries=0
         ) as client,
         httpx.AsyncClient(follow_redirects=True) as http,
     ):
@@ -113,7 +113,7 @@ def main() -> None:
         return
 
     settings = load_config()
-    if not settings.pollinations_api_key:
+    if not settings.api_key:
         st.error(MISSING_KEY_MESSAGE)
         return
 

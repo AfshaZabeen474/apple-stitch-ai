@@ -11,6 +11,19 @@ STATIC_DIR = PROJECT_ROOT / "static"
 MAX_FABRICS = 3
 MAX_UPLOAD_MB = 10
 
+__all__ = [
+    "APP_DIR",
+    "MAX_FABRICS",
+    "MAX_UPLOAD_MB",
+    "MISSING_KEY_MESSAGE",
+    "PROJECT_ROOT",
+    "STATIC_DIR",
+    "TEXT_BASE_URL",
+    "Settings",
+    "load_config",
+    "load_prompt",
+]
+
 
 def _setting(name: str) -> str | None:
     """Read a setting from Streamlit secrets (Cloud), falling back to the environment / local .env."""
@@ -25,17 +38,16 @@ def _setting(name: str) -> str | None:
 
 
 TEXT_BASE_URL = "https://text.pollinations.ai/openai/v1"
-MISSING_KEY_MESSAGE = (
-    "POLLINATIONS_API_KEY is not set. Add it to the app's Secrets on Streamlit Cloud, "
-    "or to the local .env file, before generating looks."
-)
+MISSING_KEY_MESSAGE = "POLLINATIONS_API_KEY is not set. Add it to Secrets on Streamlit Cloud or to your local .env file."
 
 
 @dataclass(frozen=True)
 class Settings:
-    pollinations_api_key: str | None
-    text_model: str
-    image_model: str
+    api_key: str | None
+    text_model: str = "openai"
+    image_model: str = "flux"
+    max_fabrics: int = MAX_FABRICS
+    max_upload_mb: int = MAX_UPLOAD_MB
 
 
 def load_config() -> Settings:
@@ -44,7 +56,7 @@ def load_config() -> Settings:
     if api_key:
         os.environ["POLLINATIONS_API_KEY"] = api_key
     return Settings(
-        pollinations_api_key=api_key,
+        api_key=api_key,
         text_model=_setting("POLLINATIONS_TEXT_MODEL") or "openai",
         image_model=_setting("POLLINATIONS_MODEL") or "flux",
     )
