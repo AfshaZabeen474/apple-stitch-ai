@@ -18,7 +18,19 @@ Set `OPENAI_API_KEY` in `.env`, using an OpenAI project with billing and access 
 & .\.venv\Scripts\python.exe -m streamlit run app\main.py --server.address 127.0.0.1
 ```
 
-Open the localhost URL printed by Streamlit. The default models are `gpt-4o` for analysis and styling, and `gpt-image-1` for image editing with high-fidelity swatch references. If overriding them in `.env`, use models that support the same input and output features. Each submission makes two reasoning calls and two or three image calls, which can incur charges.
+Open the localhost URL printed by Streamlit.
+
+### Deploy to Streamlit Community Cloud
+
+Set **Main file path** to `app/main.py` and choose Python 3.11 or newer. Under **Settings → Secrets**, add:
+
+```toml
+OPENAI_API_KEY = "sk-..."
+```
+
+The app reads `OPENAI_API_KEY`, `OPENAI_STYLIST_MODEL`, and `OPENAI_IMAGE_MODEL` from Streamlit secrets first, then from environment variables or the local `.env` file.
+
+The default models are `gpt-4o` for analysis and styling, and `gpt-image-1` for image editing with high-fidelity swatch references. If overriding them in `.env`, use models that support the same input and output features. Each submission makes two reasoning calls and two or three image calls, which can incur charges.
 
 ## What goes to OpenAI
 

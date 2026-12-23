@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from PIL import Image
 from streamlit.testing.v1 import AppTest
 
+from app import config
 from app.schemas import Concept, Fabric, PipelineError, RenderedConcept
 from app.services.pipeline import create_looks
 from app.utils.image_helpers import prepare_swatch
@@ -186,6 +187,23 @@ class UploadAndDisplayTest(unittest.TestCase):
         )
         with Image.open(BytesIO(card)) as image:
             self.assertEqual((image.format, image.size), ("JPEG", (1080, 1350)))
+
+    def test_api_key_prefers_secrets_then_environment(self):
+        no_secrets_file = mock.Mock(get=mock.Mock(side_effect=FileNotFoundError))
+        cases = (
+            ({"OPENAI_API_KEY": " sk-cloud "}, "sk-env", "sk-cloud"),
+            (no_secrets_file, "sk-env", "sk-env"),
+            (no_secrets_file, None, None),
+        )
+        for secrets, env_key, expected in cases:
+            with self.subTest(expected=expected), mock.patch.dict(os.environ), \
+                    mock.patch.object(config.st, "secrets", secrets), \
+                    mock.patch.object(config, "load_dotenv"):
+                os.environ.pop("OPENAI_API_KEY", None)
+                if env_key:
+                    os.environ["OPENAI_API_KEY"] = env_key
+                self.assertEqual(config.load_config()[0], expected)
+                self.assertEqual(os.environ.get("OPENAI_API_KEY"), expected)
 
     def test_demo_combo_submits_presets_and_offers_share_card(self):
         async def fake_create_looks(client, stylist_model, image_model, fabrics):

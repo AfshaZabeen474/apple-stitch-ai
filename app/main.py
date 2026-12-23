@@ -110,7 +110,10 @@ def main() -> None:
 
     key, stylist_model, image_model = load_config()
     if not key:
-        st.error("Set OPENAI_API_KEY in the local .env file before generating looks.")
+        st.error(
+            "OPENAI_API_KEY is not set. Add it to the app's Secrets on Streamlit Cloud, "
+            "or to the local .env file, before generating looks."
+        )
         return
 
     try:
