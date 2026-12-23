@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import streamlit as st
@@ -23,15 +24,24 @@ def _setting(name: str) -> str | None:
     return str(value).strip() if value and str(value).strip() else None
 
 
-def load_config() -> tuple[str | None, str, str]:
+@dataclass(frozen=True)
+class Settings:
+    openai_api_key: str | None
+    stylist_model: str
+    pollinations_api_key: str | None
+    image_model: str
+
+
+def load_config() -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
     api_key = _setting("OPENAI_API_KEY")
     if api_key:
         os.environ["OPENAI_API_KEY"] = api_key
-    return (
-        api_key,
-        _setting("OPENAI_STYLIST_MODEL") or "gpt-4o",
-        _setting("OPENAI_IMAGE_MODEL") or "gpt-image-1",
+    return Settings(
+        openai_api_key=api_key,
+        stylist_model=_setting("OPENAI_STYLIST_MODEL") or "gpt-4o",
+        pollinations_api_key=_setting("POLLINATIONS_API_KEY"),
+        image_model=_setting("POLLINATIONS_MODEL") or "flux",
     )
 
 

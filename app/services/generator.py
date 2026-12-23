@@ -1,55 +1,74 @@
 import asyncio
 import logging
-from base64 import b64decode
-from binascii import Error as Base64Error
+from io import BytesIO
+from urllib.parse import quote
 
-from openai import APIError, AsyncOpenAI
+import httpx
+from PIL import Image, UnidentifiedImageError
 
 from app.schemas import Concept, Fabric, RenderedConcept
 
 logger = logging.getLogger(__name__)
 
+BASE_URL = "https://image.pollinations.ai/prompt/"
+WIDTH, HEIGHT = 1024, 1280
+MAX_PROMPT_CHARS = 1800
+REQUEST_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
+
+
+def build_prompt(concept: Concept, fabrics: list[Fabric]) -> str:
+    placement = "; ".join(
+        f"{fabric.user_hint or f'fabric {index}'}: {concept.fabric_mapping[fabric.id]}"
+        for index, fabric in enumerate(fabrics, start=1)
+    )
+    suffix = (
+        f" Fabric placement: {placement}. Single full-length studio catalog photo, "
+        "photorealistic textile detail, no collage, no text."
+    )
+    description = " ".join(concept.image_prompt.split())
+    room = MAX_PROMPT_CHARS - len(suffix)
+    if len(description) > room:
+        description = description[:room].rsplit(" ", 1)[0]
+    return (description + suffix)[:MAX_PROMPT_CHARS]
+
+
+def _failure_message(status: int) -> str:
+    if status in (401, 403):
+        return "The image service rejected the Pollinations API key. Check POLLINATIONS_API_KEY."
+    if status in (402, 429):
+        return "The image service is busy or out of credits. Add a Pollinations API key or retry shortly."
+    return "The image service could not render this look."
+
 
 async def render_concepts(
-    client: AsyncOpenAI, model: str, fabrics: list[Fabric], concepts: list[Concept]
+    http: httpx.AsyncClient,
+    fabrics: list[Fabric],
+    concepts: list[Concept],
+    *,
+    api_key: str | None,
+    model: str,
 ) -> list[RenderedConcept]:
-    swatches = [
-        (f"{fabric.id}.jpg", b64decode(fabric.image_data.split(",", 1)[1]), "image/jpeg")
-        for fabric in fabrics
-    ]
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    params = {"width": WIDTH, "height": HEIGHT, "model": model, "nologo": "true"}
 
     async def render(concept: Concept) -> RenderedConcept:
-        mapping = "\n".join(
-            f"Reference image {index} ({fabric.id}): {concept.fabric_mapping[fabric.id]}"
-            for index, fabric in enumerate(fabrics, start=1)
-        )
-        prompt = (
-            f"{concept.image_prompt}\n\nUse these reference photos as fabric swatches, "
-            f"not backgrounds. Follow this placement exactly:\n{mapping}\n"
-            "Preserve the visible colors, motifs, textures, and borders. "
-            "Return one full-length studio catalog photo, not a collage or swatch board."
-        )
+        url = BASE_URL + quote(build_prompt(concept, fabrics), safe="")
         try:
-            result = await client.images.edit(
-                model=model,
-                image=swatches,
-                prompt=prompt,
-                input_fidelity="high",
-                quality="high",
-                size="1024x1536",
-            )
-        except APIError as exc:
+            response = await http.get(url, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
+        except httpx.HTTPError as exc:
             logger.warning("Image request failed (%s).", type(exc).__name__)
             return RenderedConcept(concept, None, "The image service could not render this look.")
 
-        encoded = result.data[0].b64_json if result.data else None
-        if encoded:
-            try:
-                return RenderedConcept(concept, b64decode(encoded, validate=True))
-            except Base64Error:
-                logger.warning("Image service returned invalid base64 data.")
-        else:
-            logger.warning("Image service returned no picture.")
-        return RenderedConcept(concept, None, "The image service did not return a usable picture.")
+        if response.status_code != 200:
+            logger.warning("Image request returned HTTP %d.", response.status_code)
+            return RenderedConcept(concept, None, _failure_message(response.status_code))
+
+        try:
+            with Image.open(BytesIO(response.content)) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError):
+            logger.warning("Image service returned data that is not a picture.")
+            return RenderedConcept(concept, None, "The image service did not return a usable picture.")
+        return RenderedConcept(concept, response.content)
 
     return await asyncio.gather(*(render(concept) for concept in concepts))
