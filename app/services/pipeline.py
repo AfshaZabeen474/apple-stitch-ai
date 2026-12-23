@@ -1,12 +1,12 @@
 import logging
 
 import httpx
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 
 from app.config import MAX_FABRICS, Settings
 from app.schemas import Fabric, PipelineError, RenderedConcept
 from app.services.analyzer import analyze_fabrics
-from app.services.fallback import default_concepts
+from app.services.fallback import get_fallback_concepts
 from app.services.generator import render_concepts
 from app.services.stylist import style_fabrics
 
@@ -20,13 +20,17 @@ async def create_looks(
     if not 1 <= len(fabrics) <= MAX_FABRICS or [f.id for f in fabrics] != expected_ids:
         raise PipelineError("Provide 1 to 3 swatches with consecutive fabric IDs.")
 
+    model = settings.text_model
     try:
-        analysis = await analyze_fabrics(client, settings.text_model, fabrics)
-        concepts = await style_fabrics(client, settings.text_model, fabrics, analysis)
-    except Exception as exc:
+        analysis = await analyze_fabrics(client, model, fabrics)
+        concepts = await style_fabrics(client, model, fabrics, analysis)
+    except (APIError, Exception) as exc:
         # Any text-stage failure (413, 400, timeout, rate limit, bad JSON) falls back so images still render.
-        logger.warning("Text styling failed (%s); using house concepts.", type(exc).__name__)
-        concepts = default_concepts(fabrics)
+        cause = exc.__cause__ or exc
+        logger.warning(
+            "Text analysis/styling failed with %s: %s. Triggering fallback concepts.", type(cause).__name__, cause
+        )
+        concepts = get_fallback_concepts(fabrics)
     return await render_concepts(
         http, fabrics, concepts, api_key=settings.api_key, model=settings.image_model
     )

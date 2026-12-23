@@ -86,7 +86,7 @@ def _describe(fabric: Fabric, number: int) -> str:
     return f"{color} fabric" if color else f"fabric {number}"
 
 
-def default_concepts(fabrics: list[Fabric]) -> list[Concept]:
+def get_fallback_concepts(fabrics: list[Fabric]) -> list[Concept]:
     names = [_describe(fabric, number) for number, fabric in enumerate(fabrics, start=1)]
     concepts = []
     for look in _LOOKS:
