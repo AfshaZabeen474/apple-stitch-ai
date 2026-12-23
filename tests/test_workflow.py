@@ -1,0 +1,213 @@
+import asyncio
+import json
+import os
+import unittest
+from base64 import b64decode, b64encode
+from io import BytesIO
+from pathlib import Path
+from unittest import mock
+
+import httpx
+from openai import AsyncOpenAI
+from PIL import Image
+from streamlit.testing.v1 import AppTest
+
+from app.schemas import Concept, Fabric, PipelineError, RenderedConcept
+from app.services.pipeline import create_looks
+from app.utils.image_helpers import prepare_swatch
+from app.utils.share_card import build_share_card
+from app.utils.swatch_library import PRESETS
+
+ENTRY = str(Path(__file__).resolve().parents[1] / "app" / "main.py")
+
+
+def swatch(color: str, size: tuple[int, int] = (32, 24)) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", size, color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def structured_response(payload: dict) -> httpx.Response:
+    return httpx.Response(200, json={
+        "id": "resp_test",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": json.dumps(payload), "annotations": []}],
+        }],
+    })
+
+
+class WorkflowTest(unittest.IsolatedAsyncioTestCase):
+    async def run_workflow(self, *, bad_mapping: bool = False):
+        fabrics = [
+            Fabric(id="fabric_1", image_data=prepare_swatch(swatch("blue")), user_hint="Velvet"),
+            Fabric(id="fabric_2", image_data=prepare_swatch(swatch("gold"))),
+        ]
+        observations = {"fabrics": [
+            {
+                "id": fabric.id,
+                "colors": [color],
+                "motifs": "Solid",
+                "borders": "Not visible",
+                "pattern": "Solid",
+                "texture": "Smooth",
+                "material_and_drape": material,
+            }
+            for fabric, color, material in zip(fabrics, ["blue", "gold"], ["Velvet", "Unknown"])
+        ]}
+        first_mapping = [
+            {"fabric_id": "fabric_1", "garment_parts": "Bodice"},
+            {"fabric_id": "fabric_1" if bad_mapping else "fabric_2", "garment_parts": "Dupatta"},
+        ]
+        drafts = {"concepts": [
+            {
+                "style_name": name,
+                "category": category,
+                "fabric_mapping": mapping,
+                "why_it_works": "The swatches contrast in tone.",
+                "image_prompt": f"Studio portrait of the {name}.",
+            }
+            for name, category, mapping in (
+                ("A-line Anarkali", "Ethnic", first_mapping),
+                ("Column Gown", "Contemporary", [
+                    {"fabric_id": "fabric_1", "garment_parts": "Skirt"},
+                    {"fabric_id": "fabric_2", "garment_parts": "Sleeves"},
+                ]),
+            )
+        ]}
+        render_count = 0
+        both_started = asyncio.Event()
+        rendered_photo = swatch("blue")
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal render_count
+            body = await request.aread()
+            if request.url.path == "/v1/responses":
+                payload = json.loads(body)
+                self.assertFalse(payload["store"])
+                if payload["text"]["format"]["name"] == "FabricAnalysis":
+                    content = payload["input"][0]["content"]
+                    self.assertEqual(len(content), 4)
+                    for index, fabric in enumerate(fabrics):
+                        self.assertEqual(json.loads(content[index * 2]["text"]), {
+                            "id": fabric.id, "user_hint": fabric.user_hint,
+                        })
+                        self.assertEqual(content[index * 2 + 1]["image_url"], fabric.image_data)
+                    return structured_response(observations)
+
+                self.assertEqual(json.loads(payload["input"]), {
+                    "observations": observations["fabrics"],
+                    "shopkeeper_hints": {"fabric_1": "Velvet", "fabric_2": ""},
+                })
+                return structured_response(drafts)
+
+            self.assertFalse(bad_mapping, "Invalid placement must stop before rendering.")
+            self.assertEqual(request.url.path, "/v1/images/edits")
+            for fabric in fabrics:
+                self.assertIn(f'filename="{fabric.id}.jpg"'.encode(), body)
+                self.assertIn(b64decode(fabric.image_data.split(",", 1)[1]), body)
+            self.assertIn(b"1024x1536", body)
+            self.assertIn(b"Reference image 1 (fabric_1):", body)
+            self.assertIn(b"Reference image 2 (fabric_2):", body)
+
+            render_count += 1
+            if render_count == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=5)
+
+            if b"Column Gown" in body:
+                self.assertIn(b"(fabric_2): Sleeves", body)
+                return httpx.Response(429, json={"error": {"message": "Test rate limit"}})
+            self.assertIn(b"(fabric_2): Dupatta", body)
+            return httpx.Response(200, json={
+                "created": 1,
+                "data": [{"b64_json": b64encode(rendered_photo).decode()}],
+            })
+
+        async with AsyncOpenAI(
+            api_key="test-key",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            max_retries=0,
+        ) as client:
+            return await create_looks(client, "gpt-4o", "gpt-image-1", fabrics)
+
+    async def test_parallel_reference_renders_preserve_placement_and_partial_success(self):
+        with self.assertLogs("app.services.generator", "WARNING"):
+            looks = await self.run_workflow()
+        self.assertEqual([look.concept.style_name for look in looks], ["A-line Anarkali", "Column Gown"])
+        self.assertEqual(looks[0].concept.fabric_mapping, {"fabric_1": "Bodice", "fabric_2": "Dupatta"})
+        self.assertEqual(looks[0].image, swatch("blue"))
+        self.assertIsNone(looks[1].image)
+        self.assertIn("could not render", looks[1].error or "")
+
+    async def test_duplicate_fabric_in_mapping_stops_before_rendering(self):
+        with self.assertRaisesRegex(PipelineError, "exactly once"):
+            await self.run_workflow(bad_mapping=True)
+
+
+class UploadAndDisplayTest(unittest.TestCase):
+    def test_resizes_swatch_and_removes_metadata(self):
+        buffer = BytesIO()
+        image = Image.new("RGB", (1920, 960), "blue")
+        exif = Image.Exif()
+        exif[305] = "test metadata"
+        image.save(buffer, format="JPEG", exif=exif)
+        data_url = prepare_swatch(buffer.getvalue())
+        with Image.open(BytesIO(b64decode(data_url.split(",", 1)[1]))) as prepared:
+            self.assertEqual(prepared.size, (1536, 768))
+            self.assertNotIn(305, prepared.getexif())
+
+    def test_invalid_photo_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "readable JPEG"):
+            prepare_swatch(b"not an image")
+
+    def test_storefront_rejects_empty_submission(self):
+        app = AppTest.from_file(ENTRY).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(len(app.get("file_uploader")), 3)
+        app.button[-1].click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.warning[0].value, "Add at least one fabric photo to get started.")
+
+    def test_preset_library_swatches_are_usable(self):
+        self.assertEqual(len(PRESETS), 10)
+        for preset in PRESETS:
+            self.assertTrue(prepare_swatch(preset.path.read_bytes()).startswith("data:image/jpeg"))
+
+    def test_share_card_is_whatsapp_sized(self):
+        card = build_share_card(
+            swatch("blue", (1024, 1536)), "A very long royal velvet Anarkali name " * 3, "Ethnic Festive",
+            [(f"Fabric {i} (Gold zari organza)", swatch(c, (400, 300))) for i, c in enumerate(("blue", "gold", "red"), 1)],
+        )
+        with Image.open(BytesIO(card)) as image:
+            self.assertEqual((image.format, image.size), ("JPEG", (1080, 1350)))
+
+    def test_demo_combo_submits_presets_and_offers_share_card(self):
+        async def fake_create_looks(client, stylist_model, image_model, fabrics):
+            self.assertEqual([f.user_hint for f in fabrics], [PRESETS[0].hint, PRESETS[1].hint])
+            concept = Concept(
+                style_name="Velvet Anarkali", category="Ethnic",
+                fabric_mapping={"fabric_1": "Body", "fabric_2": "Dupatta"},
+                why_it_works="Contrast.", image_prompt="Studio photo.",
+            )
+            return [
+                RenderedConcept(concept, swatch("blue", (64, 96))),
+                RenderedConcept(concept.model_copy(update={"style_name": "Gown"}), None, "Render failed."),
+            ]
+
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
+                mock.patch("app.services.pipeline.create_looks", fake_create_looks):
+            app = AppTest.from_file(ENTRY, default_timeout=30).run()
+            app.button[0].click().run()
+            self.assertEqual(app.selectbox[0].value, PRESETS[0].slug)
+            self.assertEqual(app.selectbox[1].value, PRESETS[1].slug)
+            app.button[-1].click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual([s.value for s in app.subheader][-2:], ["Velvet Anarkali", "Gown"])
+        self.assertEqual(app.warning[0].value, "Render failed.")
+        self.assertEqual(len(app.get("download_button")), 1)
