@@ -13,8 +13,8 @@ from PIL import Image
 from streamlit.testing.v1 import AppTest
 
 from app import config
-from app.schemas import Concept, Fabric, PipelineError, RenderedConcept
-from app.services.generator import MAX_PROMPT_CHARS, build_prompt
+from app.schemas import Concept, Fabric, RenderedConcept
+from app.services.generator import MAX_PROMPT_CHARS, build_prompt, render_concepts
 from app.services.pipeline import create_looks
 from app.utils.image_helpers import prepare_swatch
 from app.utils.share_card import build_share_card
@@ -44,7 +44,7 @@ def chat_response(payload: dict) -> httpx.Response:
 
 
 class WorkflowTest(unittest.IsolatedAsyncioTestCase):
-    async def run_workflow(self, *, pollinations_key: str, bad_mapping: bool = False):
+    async def run_workflow(self, *, pollinations_key: str):
         fabrics = [
             Fabric(id="fabric_1", image_data=prepare_swatch(swatch("blue")), user_hint="Velvet"),
             Fabric(id="fabric_2", image_data=prepare_swatch(swatch("gold"))),
@@ -63,7 +63,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         ]}
         first_mapping = [
             {"fabric_id": "fabric_1", "garment_parts": "Bodice"},
-            {"fabric_id": "fabric_1" if bad_mapping else "fabric_2", "garment_parts": "Dupatta"},
+            {"fabric_id": "fabric_2", "garment_parts": "Dupatta"},
         ]
         drafts = {"concepts": [
             {
@@ -112,7 +112,6 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                 })
                 return chat_response(drafts)
 
-            self.assertFalse(bad_mapping, "Invalid placement must stop before rendering.")
             prefix = "/prompt/"
             self.assertEqual(request.url.host, "image.pollinations.ai")
             self.assertTrue(request.url.path.startswith(prefix))
@@ -159,9 +158,81 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(prompt), MAX_PROMPT_CHARS)
         self.assertIn("Fabric placement: Velvet: Skirt.", prompt)
 
-    async def test_duplicate_fabric_in_mapping_stops_before_rendering(self):
-        with self.assertRaisesRegex(PipelineError, "exactly once"):
-            await self.run_workflow(bad_mapping=True, pollinations_key="sk_test")
+    async def test_free_tier_rate_limit_is_retried_until_every_look_renders(self):
+        fabrics = [Fabric(id="fabric_1", image_data="", user_hint="Velvet")]
+        concepts = [
+            Concept(style_name=f"Look {n}", category="Ethnic", fabric_mapping={"fabric_1": "Kurta"},
+                    why_it_works="Drape.", image_prompt=f"look {n}")
+            for n in range(3)
+        ]
+        calls = 0
+        delays: list[float] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            # Like the live free tier: the first parallel request renders, the other two get 402 + Retry-After.
+            if calls in (2, 3):
+                return httpx.Response(402, json={"error": "FREE_LIMIT"}, headers={"retry-after": "45"})
+            return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
+
+        async def fake_sleep(seconds: float) -> None:
+            delays.append(seconds)
+            await asyncio.sleep(0)
+
+        with mock.patch("app.services.generator._sleep", fake_sleep):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                looks = await render_concepts(http, fabrics, concepts, api_key=None, model="flux")
+        self.assertEqual([look.error for look in looks], [None, None, None])
+        self.assertTrue(all(look.image == swatch("red") for look in looks))
+        self.assertEqual(calls, 5)
+        self.assertEqual(delays, [45.0, 45.0])
+
+    async def test_text_failures_fall_back_to_house_concepts(self):
+        fabrics = [
+            Fabric(id="fabric_1", image_data=prepare_swatch(swatch((200, 30, 40))), user_hint="Katan Silk"),
+            Fabric(id="fabric_2", image_data=prepare_swatch(swatch((205, 165, 60)))),
+        ]
+        invalid_drafts = {"concepts": [{
+            "style_name": "Gown", "category": "Contemporary", "why_it_works": "x", "image_prompt": "x",
+            "fabric_mapping": [{"fabric_id": "fabric_1", "garment_parts": "Bodice"}],
+        }] * 2}
+        for case, text_reply in (
+            ("payload too large", httpx.Response(413, json={"error": "Request too large"})),
+            ("invalid stylist reply", chat_response(invalid_drafts)),
+        ):
+            prompts = []
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.host == "text.pollinations.ai":
+                    payload = json.loads(await request.aread())
+                    if '"FabricAnalysis"' in payload["messages"][0]["content"]:
+                        if text_reply.status_code != 200:
+                            return text_reply
+                        return chat_response({"fabrics": [
+                            {"id": f.id, "colors": ["red"], "motifs": "", "borders": "", "pattern": "",
+                             "texture": "", "material_and_drape": ""} for f in fabrics
+                        ]})
+                    return text_reply
+                prompts.append(request.url.path)
+                return httpx.Response(200, content=swatch("blue"), headers={"content-type": "image/png"})
+
+            with self.subTest(case), self.assertLogs("app.services.pipeline", "WARNING"):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http, \
+                        AsyncOpenAI(
+                            base_url=config.TEXT_BASE_URL, api_key="sk_test", http_client=http, max_retries=0
+                        ) as client:
+                    looks = await create_looks(client, http, config.Settings("sk_test"), fabrics)
+                self.assertEqual([look.concept.style_name for look in looks], [
+                    "A-Line Embroidered Kurti Suit",
+                    "Festive Anarkali with Draped Dupatta",
+                    "Contemporary Indo-Western Coord Set",
+                ])
+                self.assertTrue(all(look.image == swatch("blue") for look in looks))
+                for look in looks:
+                    self.assertEqual(sorted(look.concept.fabric_mapping), ["fabric_1", "fabric_2"])
+                self.assertEqual(len(prompts), 3)
+                self.assertTrue(all("red Katan Silk" in p and "gold fabric" in p for p in prompts))
 
 
 class UploadAndDisplayTest(unittest.TestCase):

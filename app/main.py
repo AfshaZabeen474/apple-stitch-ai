@@ -13,8 +13,7 @@ from base64 import b64decode
 
 import httpx
 import streamlit as st
-from openai import APIError, AsyncOpenAI
-from pydantic import ValidationError
+from openai import AsyncOpenAI
 
 from app.config import MAX_FABRICS, MAX_UPLOAD_MB, MISSING_KEY_MESSAGE, TEXT_BASE_URL, Settings, load_config
 from app.schemas import Fabric, PipelineError, RenderedConcept
@@ -118,24 +117,10 @@ def main() -> None:
         return
 
     try:
-        with st.spinner("Analyzing fabrics and rendering your looks. This can take a few minutes."):
+        with st.spinner("Styling your fabrics and rendering your looks. This can take a few minutes."):
             looks = asyncio.run(generate_looks(settings, fabrics))
     except PipelineError as exc:
         st.error(f"{exc} Try again with clear swatch photos.")
-        return
-    except APIError as exc:
-        status = getattr(exc, "status_code", None)
-        logger.warning("Styling request failed (%s, HTTP %s).", type(exc).__name__, status)
-        if status in (401, 403):
-            st.error("Pollinations rejected the API key. Check POLLINATIONS_API_KEY, then retry.")
-        elif status in (402, 429):
-            st.error("Pollinations is busy or the key is out of credits. Wait a minute, then retry.")
-        else:
-            st.error("Pollinations could not complete the styling request. Please retry.")
-        return
-    except ValidationError:
-        logger.warning("Pollinations returned an invalid styling response.")
-        st.error("The styling response was incomplete. Please try again.")
         return
 
     st.header("Your outfit concepts")

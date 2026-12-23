@@ -28,12 +28,13 @@ Set **Main file path** to `app/main.py` and choose Python 3.11 or newer. Under *
 POLLINATIONS_API_KEY = "sk_..."
 ```
 
-The app reads `POLLINATIONS_API_KEY`, `POLLINATIONS_TEXT_MODEL`, and `POLLINATIONS_MODEL` from Streamlit secrets first, then from environment variables or the local `.env` file. Without `POLLINATIONS_API_KEY`, the app shows an error and does not generate. The free Pollinations tier can't analyze photos (16,000-character request limit) and allows only one reply every 45 seconds per network, so it can't complete the analyze-then-style flow.
+The app reads `POLLINATIONS_API_KEY` and `POLLINATIONS_MODEL` (image model) from Streamlit secrets first, then from environment variables or the local `.env` file. Without `POLLINATIONS_API_KEY`, the app shows an error and does not generate.
 
 Each submission makes two text calls and two or three image calls, all to Pollinations.ai:
 
-- **Analysis and styling:** sent to Pollinations' OpenAI-compatible endpoint, `https://text.pollinations.ai/openai/v1`, using the `openai` model by default (`POLLINATIONS_TEXT_MODEL`). The analysis call includes the swatch photos, so the model must accept image input. Replies are requested in JSON mode and validated by the app.
-- **Images:** every look is requested from `https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1280&model=flux&nologo=true`, all at the same time.
+- **Analysis and styling:** sent to Pollinations' OpenAI-compatible endpoint, `https://text.pollinations.ai/openai/v1`, with the `openai` model. The analysis call includes the swatch photos, so the model must accept image input. Replies are requested in JSON mode and validated by the app.
+- **Offline fallback:** if either text call fails for any reason (request too large, bad request, timeout, rate limit, or an invalid reply), the app uses three built-in house designs instead: an A-Line Embroidered Kurti Suit, a Festive Anarkali with Draped Dupatta, and a Contemporary Indo-Western Coord Set. Their image prompts use the fabric labels and each swatch's dominant color, read locally, so images are still generated. The free Pollinations tier (16,000-character request limit, one reply every 45 seconds) usually ends up here.
+- **Images:** every look is requested from `https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1280&model=flux&nologo=true`, all at the same time. If the service is busy (HTTP 429 or 5xx, a network error, or the free tier's HTTP 402 with `Retry-After`), the app waits as instructed and retries, one look at a time, up to five attempts per look. Without a key, the free tier serves one image every 45 seconds, so three looks take about two minutes; with a key they render in parallel. A 402 without `Retry-After` (no credits) or a 401/403 (rejected key) is shown on that look's card right away.
 
 In both cases the key is sent only in an `Authorization: Bearer` header, never in the URL.
 
@@ -57,4 +58,4 @@ Every rendered look has a **Save for WhatsApp** button. It downloads a 1080×135
 & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests use synthetic swatches and mocked Pollinations responses; no key, network, or charges are required. They confirm that analysis and styling go to the Pollinations text endpoint in JSON mode, that renders run concurrently with the key in the header only, that fabric placement reaches each image prompt, that a failed render still leaves the other looks visible, that a missing key blocks generation, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors and motifs are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.
+The tests use synthetic swatches and mocked Pollinations responses; no key, network, or charges are required. They confirm that analysis and styling go to the Pollinations text endpoint in JSON mode, that renders run concurrently with the key in the header only, that free-tier rate limits are retried until every look renders, that fabric placement reaches each image prompt, that a failed render still leaves the other looks visible, that a missing key blocks generation, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors and motifs are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.

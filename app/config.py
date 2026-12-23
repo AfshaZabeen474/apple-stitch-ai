@@ -57,7 +57,6 @@ def load_config() -> Settings:
         os.environ["POLLINATIONS_API_KEY"] = api_key
     return Settings(
         api_key=api_key,
-        text_model=_setting("POLLINATIONS_TEXT_MODEL") or "openai",
         image_model=_setting("POLLINATIONS_MODEL") or "flux",
     )
 
