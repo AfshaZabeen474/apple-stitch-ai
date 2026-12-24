@@ -1,7 +1,15 @@
 import asyncio
 import logging
 import re
+import sys
 from base64 import b64decode
+from pathlib import Path
+
+# Deployments whose main file is app/main.py start with only app/ on sys.path; streamlit_app.py doesn't need this.
+if __name__ == "__main__":
+    _project_root = str(Path(__file__).resolve().parent.parent)
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
 
 import httpx
 import streamlit as st

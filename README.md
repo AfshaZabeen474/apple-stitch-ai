@@ -22,7 +22,7 @@ The Streamlit entry point is `streamlit_app.py` at the repository root; it impor
 
 ### Deploy to Streamlit Community Cloud
 
-Set **Main file path** to `streamlit_app.py` and choose Python 3.11 or newer. Under **Settings → Secrets**, add:
+Set **Main file path** to `streamlit_app.py` and choose Python 3.11 or newer. Existing deployments that still point at `app/main.py` also work: when it is run directly, it adds the repository root to `sys.path` before importing `app`. Under **Settings → Secrets**, add:
 
 ```toml
 HF_TOKEN = "hf_..."              # optional, recommended
