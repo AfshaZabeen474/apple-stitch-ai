@@ -14,7 +14,7 @@ from streamlit.testing.v1 import AppTest
 
 from app import config
 from app.schemas import Concept, Fabric, RenderedConcept
-from app.services.generator import MAX_PROMPT_CHARS, build_prompt, render_concepts
+from app.services.generator import MAX_PROMPT_CHARS, PIXAZO_URL, build_prompt, render_concepts
 from app.services.pipeline import create_looks
 from app.utils.image_helpers import prepare_swatch
 from app.utils.share_card import build_share_card
@@ -27,6 +27,10 @@ def swatch(color: str, size: tuple[int, int] = (32, 24)) -> bytes:
     buffer = BytesIO()
     Image.new("RGB", size, color).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+async def no_sleep(seconds: float) -> None:
+    await asyncio.sleep(0)
 
 
 def chat_response(payload: dict) -> httpx.Response:
@@ -112,15 +116,18 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                 })
                 return chat_response(drafts)
 
-            prefix = "/prompt/"
-            self.assertEqual(request.url.host, "image.pollinations.ai")
-            self.assertTrue(request.url.path.startswith(prefix))
-            self.assertEqual(dict(request.url.params), {
-                "width": "1024", "height": "1280", "model": "flux", "nologo": "true",
-            })
-            self.assertEqual(request.headers.get("authorization"), f"Bearer {pollinations_key}")
-            self.assertNotIn(pollinations_key, str(request.url))
-            prompt = request.url.path[len(prefix):]
+            if request.url.host == "cdn.test":
+                self.assertNotIn("ocp-apim-subscription-key", request.headers)
+                return httpx.Response(200, content=rendered_photo, headers={"content-type": "image/png"})
+            prompt = json.loads(body)["prompt"]
+            self.assertEqual(str(request.url), PIXAZO_URL)
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.headers["ocp-apim-subscription-key"], "pz_test")
+            self.assertEqual(request.headers["authorization"], "Bearer pz_test")
+            payload = json.loads(body)
+            self.assertEqual((payload["width"], payload["height"], payload["num_steps"]), (832, 1216, 4))
+            self.assertTrue(prompt.startswith("High-end Indian boutique catalog lookbook photograph"))
+            self.assertTrue(prompt.endswith("85mm portrait lens, 8k resolution, photorealistic."))
 
             render_count += 1
             if render_count == 2:
@@ -128,26 +135,28 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(both_started.wait(), timeout=5)
 
             if "Column Gown" in prompt:
-                self.assertIn("Fabric placement: Velvet: Skirt; fabric 2: Sleeves.", prompt)
-                return httpx.Response(402, json={"error": "Test rate limit"})
-            self.assertIn("Fabric placement: Velvet: Bodice; fabric 2: Dupatta.", prompt)
-            return httpx.Response(200, content=rendered_photo, headers={"content-type": "image/png"})
+                self.assertIn("fabric placement: Velvet: Skirt; fabric 2: Sleeves;", prompt)
+                return httpx.Response(429, json={"error": "Test rate limit"})
+            self.assertIn("fabric placement: Velvet: Bodice; fabric 2: Dupatta;", prompt)
+            return httpx.Response(200, json={"output": "https://cdn.test/look.png", "model_used": "flux-2-klein-4b"})
 
-        settings = config.Settings(pollinations_key, "openai", "flux")
+        settings = config.Settings(pollinations_key, "pz_test")
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http, \
                 AsyncOpenAI(
                     base_url=config.TEXT_BASE_URL, api_key=pollinations_key, http_client=http, max_retries=0
                 ) as client:
-            return await create_looks(client, http, settings, fabrics)
+            with mock.patch("app.services.generator._sleep", no_sleep):
+                return await create_looks(client, http, settings, fabrics)
 
     async def test_parallel_renders_preserve_placement_and_partial_success(self):
         with self.assertLogs("app.services.generator", "WARNING"):
             looks = await self.run_workflow(pollinations_key="sk_test")
         self.assertEqual([look.concept.style_name for look in looks], ["A-line Anarkali", "Column Gown"])
         self.assertEqual(looks[0].concept.fabric_mapping, {"fabric_1": "Bodice", "fabric_2": "Dupatta"})
-        self.assertEqual(looks[0].image, swatch("blue"))
+        self.assertIsInstance(looks[0].image, Image.Image)
+        self.assertEqual(looks[0].image.convert("RGB").getpixel((0, 0)), (0, 0, 255))
         self.assertIsNone(looks[1].image)
-        self.assertIn("busy or out of credits", looks[1].error or "")
+        self.assertIn("busy", looks[1].error or "")
 
     def test_long_prompt_is_trimmed_but_keeps_placement(self):
         concept = Concept(
@@ -156,9 +165,10 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         )
         prompt = build_prompt(concept, [Fabric(id="fabric_1", image_data="", user_hint="Velvet")])
         self.assertLessEqual(len(prompt), MAX_PROMPT_CHARS)
-        self.assertIn("Fabric placement: Velvet: Skirt.", prompt)
+        self.assertIn("fabric placement: Velvet: Skirt;", prompt)
+        self.assertTrue(prompt.endswith("photorealistic."))
 
-    async def test_free_tier_rate_limit_is_retried_until_every_look_renders(self):
+    async def test_busy_gateway_is_retried_until_every_look_renders(self):
         fabrics = [Fabric(id="fabric_1", image_data="", user_hint="Velvet")]
         concepts = [
             Concept(style_name=f"Look {n}", category="Ethnic", fabric_mapping={"fabric_1": "Kurta"},
@@ -170,11 +180,12 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
 
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal calls
+            if request.url.host == "cdn.test":
+                return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
             calls += 1
-            # Like the live free tier: the first parallel request renders, the other two get 402 + Retry-After.
             if calls in (2, 3):
-                return httpx.Response(402, json={"error": "FREE_LIMIT"}, headers={"retry-after": "45"})
-            return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
+                return httpx.Response(503, json={"error": "Busy"}, headers={"retry-after": "5"})
+            return httpx.Response(200, json={"output": "https://cdn.test/look.png"})
 
         async def fake_sleep(seconds: float) -> None:
             delays.append(seconds)
@@ -182,11 +193,33 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch("app.services.generator._sleep", fake_sleep):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-                looks = await render_concepts(http, fabrics, concepts, api_key=None, model="flux")
+                looks = await render_concepts(http, fabrics, concepts, api_key="pz_test")
         self.assertEqual([look.error for look in looks], [None, None, None])
-        self.assertTrue(all(look.image == swatch("red") for look in looks))
+        self.assertTrue(all(look.image.convert("RGB").getpixel((0, 0)) == (255, 0, 0) for look in looks))
         self.assertEqual(calls, 5)
-        self.assertEqual(delays, [45.0, 45.0])
+        self.assertEqual(delays, [5.0, 5.0])
+
+    async def test_network_error_fails_only_that_look(self):
+        fabrics = [Fabric(id="fabric_1", image_data="", user_hint="Velvet")]
+        concepts = [
+            Concept(style_name=name, category="Ethnic", fabric_mapping={"fabric_1": "Kurta"},
+                    why_it_works="Drape.", image_prompt=name)
+            for name in ("Good look", "Broken look")
+        ]
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "cdn.test":
+                return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
+            if "Broken look" in json.loads(await request.aread())["prompt"]:
+                raise httpx.ReadTimeout("timed out", request=request)
+            return httpx.Response(200, json={"output": "https://cdn.test/look.png"})
+
+        with mock.patch("app.services.generator._sleep", no_sleep), self.assertLogs("app.services.generator"):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                good, broken = await render_concepts(http, fabrics, concepts, api_key="pz_test")
+        self.assertIsInstance(good.image, Image.Image)
+        self.assertIsNone(broken.image)
+        self.assertEqual(broken.error, "The image service could not render this look.")
 
     async def test_text_failures_fall_back_to_house_concepts(self):
         fabrics = [
@@ -214,21 +247,23 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                              "texture": "", "material_and_drape": ""} for f in fabrics
                         ]})
                     return text_reply
-                prompts.append(request.url.path)
-                return httpx.Response(200, content=swatch("blue"), headers={"content-type": "image/png"})
+                if request.url.host == "cdn.test":
+                    return httpx.Response(200, content=swatch("blue"), headers={"content-type": "image/png"})
+                prompts.append(json.loads(await request.aread())["prompt"])
+                return httpx.Response(200, json={"output": "https://cdn.test/look.png"})
 
             with self.subTest(case), self.assertLogs("app.services.pipeline", "WARNING"):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http, \
                         AsyncOpenAI(
                             base_url=config.TEXT_BASE_URL, api_key="sk_test", http_client=http, max_retries=0
                         ) as client:
-                    looks = await create_looks(client, http, config.Settings("sk_test"), fabrics)
+                    looks = await create_looks(client, http, config.Settings("sk_test", "pz_test"), fabrics)
                 self.assertEqual([look.concept.style_name for look in looks], [
                     "A-Line Embroidered Kurti Suit",
                     "Festive Anarkali with Draped Dupatta",
                     "Contemporary Indo-Western Coord Set",
                 ])
-                self.assertTrue(all(look.image == swatch("blue") for look in looks))
+                self.assertTrue(all(look.image.convert("RGB").getpixel((0, 0)) == (0, 0, 255) for look in looks))
                 for look in looks:
                     self.assertEqual(sorted(look.concept.fabric_mapping), ["fabric_1", "fabric_2"])
                 self.assertEqual(len(prompts), 3)
@@ -266,31 +301,34 @@ class UploadAndDisplayTest(unittest.TestCase):
 
     def test_share_card_is_whatsapp_sized(self):
         card = build_share_card(
-            swatch("blue", (1024, 1536)), "A very long royal velvet Anarkali name " * 3, "Ethnic Festive",
+            Image.new("RGB", (832, 1216), "blue"), "A very long royal velvet Anarkali name " * 3, "Ethnic Festive",
             [(f"Fabric {i} (Gold zari organza)", swatch(c, (400, 300))) for i, c in enumerate(("blue", "gold", "red"), 1)],
         )
         with Image.open(BytesIO(card)) as image:
             self.assertEqual((image.format, image.size), ("JPEG", (1080, 1350)))
 
-    def test_api_key_prefers_secrets_then_environment(self):
+    def test_api_keys_prefer_secrets_then_environment(self):
         no_secrets_file = mock.Mock(get=mock.Mock(side_effect=FileNotFoundError))
         cases = (
-            ({"POLLINATIONS_API_KEY": " sk-cloud "}, "sk-env", "sk-cloud"),
-            (no_secrets_file, "sk-env", "sk-env"),
+            ({"PIXAZO_API_KEY": " pz-cloud "}, "pz-env", "pz-cloud"),
+            (no_secrets_file, "pz-env", "pz-env"),
             (no_secrets_file, None, None),
         )
         for secrets, env_key, expected in cases:
             with self.subTest(expected=expected), mock.patch.dict(os.environ), \
                     mock.patch.object(config.st, "secrets", secrets), \
                     mock.patch.object(config, "load_dotenv"):
-                os.environ.pop("POLLINATIONS_API_KEY", None)
+                os.environ.pop("PIXAZO_API_KEY", None)
+                os.environ["POLLINATIONS_API_KEY"] = "sk-text"
                 if env_key:
-                    os.environ["POLLINATIONS_API_KEY"] = env_key
-                self.assertEqual(config.load_config().api_key, expected)
-                self.assertEqual(os.environ.get("POLLINATIONS_API_KEY"), expected)
+                    os.environ["PIXAZO_API_KEY"] = env_key
+                settings = config.load_config()
+                self.assertEqual(settings.pixazo_api_key, expected)
+                self.assertEqual(os.environ.get("PIXAZO_API_KEY"), expected)
+                self.assertEqual(settings.api_key, "sk-text")
 
-    def test_missing_pollinations_key_blocks_generation(self):
-        with mock.patch.dict(os.environ, {"POLLINATIONS_API_KEY": ""}), \
+    def test_missing_pixazo_key_blocks_generation(self):
+        with mock.patch.dict(os.environ, {"PIXAZO_API_KEY": "", "POLLINATIONS_API_KEY": "sk-text"}), \
                 mock.patch.object(config, "load_dotenv"), \
                 mock.patch("app.services.pipeline.create_looks") as create_looks_mock:
             app = AppTest.from_file(ENTRY, default_timeout=30).run()
@@ -309,11 +347,11 @@ class UploadAndDisplayTest(unittest.TestCase):
                 why_it_works="Contrast.", image_prompt="Studio photo.",
             )
             return [
-                RenderedConcept(concept, swatch("blue", (64, 96))),
+                RenderedConcept(concept, Image.new("RGB", (64, 96), "blue")),
                 RenderedConcept(concept.model_copy(update={"style_name": "Gown"}), None, "Render failed."),
             ]
 
-        with mock.patch.dict(os.environ, {"POLLINATIONS_API_KEY": "test-key"}), \
+        with mock.patch.dict(os.environ, {"PIXAZO_API_KEY": "test-key"}), \
                 mock.patch("app.services.pipeline.create_looks", fake_create_looks):
             app = AppTest.from_file(ENTRY, default_timeout=30).run()
             app.button[0].click().run()

@@ -31,6 +31,4 @@ async def create_looks(
             "Text analysis/styling failed with %s: %s. Triggering fallback concepts.", type(cause).__name__, cause
         )
         concepts = get_fallback_concepts(fabrics)
-    return await render_concepts(
-        http, fabrics, concepts, api_key=settings.api_key, model=settings.image_model
-    )
+    return await render_concepts(http, fabrics, concepts, api_key=settings.pixazo_api_key or "")

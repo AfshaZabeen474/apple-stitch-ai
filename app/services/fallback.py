@@ -99,9 +99,8 @@ def get_fallback_concepts(fabrics: list[Fabric]) -> list[Concept]:
             fabric_mapping={fabric.id: part for fabric, part in zip(fabrics, parts)},
             why_it_works=look["why"].format(main=names[0], rest=rest),
             image_prompt=(
-                "Professional full-length studio catalog photograph of an adult Indian woman model wearing "
-                f"{look['silhouette']}. Fabrics: {details}. Natural drape, true-to-fabric colors and texture, "
-                "soft boutique lighting, plain light backdrop, minimal jewelry."
+                f"{look['silhouette']}, with {details}; natural drape, true-to-fabric colors and texture, "
+                "minimal jewelry, plain light backdrop"
             ),
         ))
     return concepts

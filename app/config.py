@@ -38,27 +38,25 @@ def _setting(name: str) -> str | None:
 
 
 TEXT_BASE_URL = "https://text.pollinations.ai/openai/v1"
-MISSING_KEY_MESSAGE = "POLLINATIONS_API_KEY is not set. Add it to Secrets on Streamlit Cloud or to your local .env file."
+MISSING_KEY_MESSAGE = "PIXAZO_API_KEY is not set. Add it to Secrets on Streamlit Cloud or to your local .env file."
 
 
 @dataclass(frozen=True)
 class Settings:
-    api_key: str | None
+    api_key: str | None = None  # Pollinations text key (optional; text failures fall back to house concepts).
+    pixazo_api_key: str | None = None  # Required for image generation.
     text_model: str = "openai"
-    image_model: str = "flux"
     max_fabrics: int = MAX_FABRICS
     max_upload_mb: int = MAX_UPLOAD_MB
 
 
 def load_config() -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
-    api_key = _setting("POLLINATIONS_API_KEY")
-    if api_key:
-        os.environ["POLLINATIONS_API_KEY"] = api_key
-    return Settings(
-        api_key=api_key,
-        image_model=_setting("POLLINATIONS_MODEL") or "flux",
-    )
+    keys = {name: _setting(name) for name in ("POLLINATIONS_API_KEY", "PIXAZO_API_KEY")}
+    for name, value in keys.items():
+        if value:
+            os.environ[name] = value
+    return Settings(api_key=keys["POLLINATIONS_API_KEY"], pixazo_api_key=keys["PIXAZO_API_KEY"])
 
 
 def load_prompt(name: str) -> str:

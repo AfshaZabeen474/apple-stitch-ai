@@ -12,7 +12,7 @@ py -m venv .venv
 Copy-Item .env.example .env
 ```
 
-Set `POLLINATIONS_API_KEY` in `.env` to a key from [enter.pollinations.ai](https://enter.pollinations.ai). The app needs no OpenAI account. Then start the app:
+Set `PIXAZO_API_KEY` in `.env` to a key from the [Pixazo API console](https://api-console.pixazo.ai). It is required for image generation. Optionally set `POLLINATIONS_API_KEY` (from [enter.pollinations.ai](https://enter.pollinations.ai)) for the AI fabric analysis and styling; without it the app usually uses its built-in house designs. The app needs no OpenAI account. Then start the app:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m streamlit run app\main.py --server.address 127.0.0.1
@@ -25,22 +25,23 @@ Open the localhost URL printed by Streamlit.
 Set **Main file path** to `app/main.py` and choose Python 3.11 or newer. Under **Settings → Secrets**, add:
 
 ```toml
-POLLINATIONS_API_KEY = "sk_..."
+PIXAZO_API_KEY = "..."
+POLLINATIONS_API_KEY = "sk_..."  # optional
 ```
 
-The app reads `POLLINATIONS_API_KEY` and `POLLINATIONS_MODEL` (image model) from Streamlit secrets first, then from environment variables or the local `.env` file. Without `POLLINATIONS_API_KEY`, the app shows an error and does not generate.
+The app reads `PIXAZO_API_KEY` and `POLLINATIONS_API_KEY` from Streamlit secrets first, then from environment variables or the local `.env` file. Without `PIXAZO_API_KEY`, the app shows an error and does not generate.
 
-Each submission makes two text calls and two or three image calls, all to Pollinations.ai:
+Each submission makes two text calls to Pollinations.ai and two or three image calls to Pixazo:
 
 - **Analysis and styling:** sent to Pollinations' OpenAI-compatible endpoint, `https://text.pollinations.ai/openai/v1`, with the `openai` model. The analysis call includes the swatch photos, so the model must accept image input. Replies are requested in JSON mode and validated by the app.
 - **Offline fallback:** if either text call fails for any reason (request too large, bad request, timeout, rate limit, or an invalid reply), the app uses three built-in house designs instead: an A-Line Embroidered Kurti Suit, a Festive Anarkali with Draped Dupatta, and a Contemporary Indo-Western Coord Set. Their image prompts use the fabric labels and each swatch's dominant color, read locally, so images are still generated. The free Pollinations tier (16,000-character request limit, one reply every 45 seconds) usually ends up here.
-- **Images:** every look is requested from `https://image.pollinations.ai/prompt/{prompt}?width=1024&height=1280&model=flux&nologo=true`, all at the same time. If the service is busy (HTTP 429 or 5xx, a network error, or the free tier's HTTP 402 with `Retry-After`), the app waits as instructed and retries, one look at a time, up to five attempts per look. Without a key, the free tier serves one image every 45 seconds, so three looks take about two minutes; with a key they render in parallel. A 402 without `Retry-After` (no credits) or a 401/403 (rejected key) is shown on that look's card right away.
+- **Images:** every look is sent at the same time as a `POST` to Pixazo's FLUX Schnell endpoint, `https://gateway.pixazo.ai/flux-1-schnell/v1/getData`, at 832×1216 portrait with 4 steps. Each outfit description is wrapped in a boutique lookbook prompt ("High-end Indian boutique catalog lookbook photograph, full body shot of an Indian female fashion model wearing …, 85mm portrait lens, 8k resolution, photorealistic."). Pixazo renders sizes other than 1024×1024 with FLUX-2 Klein 4B rather than FLUX.1 Schnell. The app then downloads the returned image URL. If Pixazo is busy (HTTP 429 or 5xx, or a network error), the app waits (honoring `Retry-After`) and retries, one look at a time, up to four attempts. A rejected key (401/403), no credits (402), or a final failure is shown on that look's card; the other looks still appear.
 
-In both cases the key is sent only in an `Authorization: Bearer` header, never in the URL.
+The Pixazo key is sent in the `Ocp-Apim-Subscription-Key` header (Pixazo's documented header) and as `Authorization: Bearer`, never in the URL, and never with the image download. The Pollinations key is sent only as `Authorization: Bearer`.
 
 ## What leaves the app
 
-The app accepts JPEG, PNG, and WebP still photos (up to 10 MB and 24 megapixels each). It resizes them and removes image metadata before sending them to Pollinations.ai with their labels for analysis. The image service receives only the text outfit description and fabric placement, never the swatch photos. Because of that, generated looks follow the described colors and motifs rather than reproducing the exact print. The app does not save generated previews to disk. This prototype is intended for local use and does not include sign-in.
+The app accepts JPEG, PNG, and WebP still photos (up to 10 MB and 24 megapixels each). It resizes them and removes image metadata before sending them to Pollinations.ai with their labels for analysis. Pixazo receives only the text outfit description and fabric placement, never the swatch photos. Because of that, generated looks follow the described colors and motifs rather than reproducing the exact print. The app does not save generated previews to disk. This prototype is intended for local use and does not include sign-in.
 
 Use well-lit close-ups that show the motif and border, and add labels when material or drape matters. Outputs are design illustrations, not color proofs or cutting plans.
 
@@ -58,4 +59,4 @@ Every rendered look has a **Save for WhatsApp** button. It downloads a 1080×135
 & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests use synthetic swatches and mocked Pollinations responses; no key, network, or charges are required. They confirm that analysis and styling go to the Pollinations text endpoint in JSON mode, that renders run concurrently with the key in the header only, that free-tier rate limits are retried until every look renders, that fabric placement reaches each image prompt, that a failed render still leaves the other looks visible, that a missing key blocks generation, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors and motifs are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.
+The tests use synthetic swatches and mocked Pollinations and Pixazo responses; no key, network, or charges are required. They confirm that analysis and styling go to the Pollinations text endpoint in JSON mode, that renders are posted to Pixazo concurrently at 832×1216 with the lookbook prompt and the key in headers only, that busy responses are retried until every look renders, that a network error fails only its own look, that fabric placement reaches each image prompt, that a missing `PIXAZO_API_KEY` blocks generation, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors and motifs are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.

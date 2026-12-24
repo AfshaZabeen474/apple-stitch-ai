@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+from PIL import Image
 from pydantic import BaseModel
 
 
@@ -55,5 +56,5 @@ class Concept(BaseModel):
 @dataclass(frozen=True)
 class RenderedConcept:
     concept: Concept
-    image: bytes | None
+    image: Image.Image | None
     error: str | None = None

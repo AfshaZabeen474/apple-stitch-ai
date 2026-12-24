@@ -26,7 +26,7 @@ def _lines(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, max_lines
 
 
 def build_share_card(
-    look_image: bytes, style_name: str, category: str, swatches: list[tuple[str, bytes]]
+    look_image: Image.Image, style_name: str, category: str, swatches: list[tuple[str, bytes]]
 ) -> bytes:
     """Compose a 4:5 JPEG card (generated look + fabric swatches) sized for WhatsApp."""
     card = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
@@ -40,8 +40,7 @@ def build_share_card(
         y += 52
 
     look_box = (40, 190, 700, 1180)
-    with Image.open(BytesIO(look_image)) as look:
-        fitted = ImageOps.contain(look.convert("RGB"), (look_box[2] - look_box[0], look_box[3] - look_box[1]))
+    fitted = ImageOps.contain(look_image.convert("RGB"), (look_box[2] - look_box[0], look_box[3] - look_box[1]))
     draw.rectangle(look_box, fill=(235, 228, 218))
     card.paste(fitted, (
         look_box[0] + (look_box[2] - look_box[0] - fitted.width) // 2,

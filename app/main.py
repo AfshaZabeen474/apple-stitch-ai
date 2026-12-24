@@ -79,8 +79,8 @@ def main() -> None:
                 )
                 slots.append((index, photo, preset, hint.strip()))
         st.caption(
-            "An uploaded photo takes priority over a shop roll. Submitting sends the swatch photos, "
-            "labels, and outfit descriptions to Pollinations.ai. Upload fabric photos only."
+            "An uploaded photo takes priority over a shop roll. Submitting sends the swatch photos and "
+            "labels to Pollinations.ai, and the outfit descriptions to Pixazo. Upload fabric photos only."
         )
         submitted = st.form_submit_button("Style My Fabric", type="primary", width="stretch")
 
@@ -112,7 +112,7 @@ def main() -> None:
         return
 
     settings = load_config()
-    if not settings.api_key:
+    if not settings.pixazo_api_key:
         st.error(MISSING_KEY_MESSAGE)
         return
 
