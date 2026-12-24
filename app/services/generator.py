@@ -1,22 +1,37 @@
 import asyncio
 import logging
+from base64 import b64decode
 from collections.abc import Awaitable, Callable
 from io import BytesIO
 from urllib.parse import quote
 
 import httpx
-from huggingface_hub import AsyncInferenceClient
+from google import genai
+from google.genai import errors, types
 from PIL import Image, UnidentifiedImageError
 
+from app.config import DEFAULT_IMAGE_MODEL
 from app.schemas import Concept, Fabric, RenderedConcept
+from app.services.analyzer import fabric_label, fabric_photos
 
 logger = logging.getLogger(__name__)
 
-HF_MODEL = "black-forest-labs/FLUX.1-schnell"
-HF_TIMEOUT = 60.0
+GEMINI_TEMPLATE = (
+    "Photorealistic full-length fashion catalogue photo of a real Indian woman wearing a stitched {style_name}. "
+    "Use the attached fabric photos exactly: {placement}. Keep the real print, colour, border and texture of "
+    "each fabric. Natural skin texture, natural pose, soft daylight boutique lighting, shot on a DSLR 85mm lens, "
+    "head to toe in frame, plain studio background. Not a painting, not 3D, not a mannequin."
+)
+GEMINI_IMAGE_CONFIG = types.GenerateContentConfig(
+    response_modalities=["IMAGE"], image_config=types.ImageConfig(aspect_ratio="3:4")
+)
+GEMINI_QUOTA_WAIT = 5.0
+
+CLOUDFLARE_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+CLOUDFLARE_TIMEOUT = httpx.Timeout(60.0, connect=15.0)
+
 POLLINATIONS_IMAGE_URL = "https://image.pollinations.ai/prompt/{prompt}?width=832&height=1216&model=flux&nologo=true"
-WIDTH, HEIGHT = 832, 1216
-MAX_PROMPT_CHARS = 1500  # Keeps the Pollinations GET URL a safe length.
+MAX_PROMPT_CHARS = 1500  # Keeps the Pollinations GET URL a safe length (Cloudflare allows 2,048).
 CATALOG_TEMPLATE = (
     "Editorial catalog photograph of an Indian woman wearing {prompt}, crisp zari embroidery, "
     "authentic silk/cotton fabric drape, natural studio lighting, 85mm lens, photorealistic, 8k resolution."
@@ -33,7 +48,17 @@ class RenderFailure(Exception):
     """A look could not be rendered; the message is shown on that look's card."""
 
 
+def gemini_prompt(concept: Concept, fabrics: list[Fabric]) -> str:
+    placement = ", ".join(
+        f"fabric {index}" + (f" ({label})" if (label := fabric_label(fabric)) else "")
+        + f" = {concept.fabric_mapping[fabric.id]}"
+        for index, fabric in enumerate(fabrics, start=1)
+    )
+    return GEMINI_TEMPLATE.format(style_name=concept.style_name, placement=placement)
+
+
 def build_prompt(concept: Concept, fabrics: list[Fabric]) -> str:
+    """Text-only prompt for the backup services, which never see the fabric photos."""
     placement = "; ".join(
         f"{fabric.user_hint or f'fabric {index}'}: {concept.fabric_mapping[fabric.id]}"
         for index, fabric in enumerate(fabrics, start=1)
@@ -114,16 +139,48 @@ def _decode(data: bytes) -> Image.Image:
 
 
 def _describe_error(exc: BaseException) -> str:
-    status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = getattr(exc, "code", None) if isinstance(exc, errors.APIError) else None
+    status = status or getattr(getattr(exc, "response", None), "status_code", None)
     message = " ".join(str(exc).split())[:300]
     return f"{type(exc).__name__}" + (f" (HTTP {status})" if status else "") + (f": {message}" if message else "")
 
 
-async def _render_hf(hf: AsyncInferenceClient, prompt: str) -> Image.Image:
-    image = await hf.text_to_image(prompt, model=HF_MODEL, width=WIDTH, height=HEIGHT)
-    if not isinstance(image, Image.Image):
-        raise RenderFailure("Hugging Face did not return a picture.")
-    return image
+async def _render_gemini(
+    client: genai.Client, model: str, prompt: str, photos: list[Image.Image]
+) -> Image.Image:
+    for attempt in range(2):
+        try:
+            response = await client.aio.models.generate_content(
+                model=model, contents=[prompt, *photos], config=GEMINI_IMAGE_CONFIG
+            )
+            break
+        except errors.APIError as exc:
+            if exc.code != 429 or attempt:
+                raise
+            logger.info("Gemini quota reached (HTTP 429); retrying once in %.0f s.", GEMINI_QUOTA_WAIT)
+            await _sleep(GEMINI_QUOTA_WAIT)
+    candidate = (response.candidates or [None])[0]
+    parts = (candidate.content.parts if candidate and candidate.content else None) or []
+    for part in parts:
+        if part.inline_data and part.inline_data.data:
+            return _decode(part.inline_data.data)
+    reason = getattr(candidate, "finish_reason", None) or getattr(response.prompt_feedback, "block_reason", None)
+    raise RenderFailure(f"Gemini returned no image (reason: {reason}).")
+
+
+async def _render_cloudflare(http: httpx.AsyncClient, credentials: tuple[str, str], prompt: str) -> Image.Image:
+    account_id, token = credentials
+    response = await http.post(
+        CLOUDFLARE_URL.format(account_id=account_id),
+        headers={"Authorization": f"Bearer {token}"},
+        json={"prompt": prompt},
+        timeout=CLOUDFLARE_TIMEOUT,
+    )
+    response.raise_for_status()
+    image = ((response.json() or {}).get("result") or {}).get("image")
+    if not image:
+        raise RenderFailure("Cloudflare returned no image.")
+    return _decode(b64decode(image))
 
 
 async def _render_pollinations(
@@ -145,23 +202,28 @@ async def render_concepts(
     fabrics: list[Fabric],
     concepts: list[Concept],
     *,
-    hf_token: str | None,
+    gemini: genai.Client | None = None,
+    image_model: str = DEFAULT_IMAGE_MODEL,
+    cloudflare: tuple[str, str] | None = None,
     pollinations_key: str | None = None,
 ) -> list[RenderedConcept]:
-    """Render every look concurrently: Hugging Face FLUX.1-schnell first, Pollinations.ai as the fallback."""
+    """Render every look concurrently. Per look: Gemini (with the fabric photos), then Cloudflare, then Pollinations."""
     retry_lock = asyncio.Lock()
-    hf = AsyncInferenceClient(provider="auto", api_key=hf_token, timeout=HF_TIMEOUT) if hf_token else None
+    photos = fabric_photos(fabrics) if gemini is not None else []
 
     async def render(concept: Concept) -> RenderedConcept:
-        prompt = build_prompt(concept, fabrics)
-        if hf is not None:
+        if gemini is not None:
             try:
-                return RenderedConcept(concept, await _render_hf(hf, prompt), provider="huggingface")
+                image = await _render_gemini(gemini, image_model, gemini_prompt(concept, fabrics), photos)
+                return RenderedConcept(concept, image, provider="gemini")
             except Exception as exc:
-                logger.warning(
-                    "Hugging Face render of %r failed with %s; falling back to Pollinations.ai.",
-                    concept.style_name, _describe_error(exc),
-                )
+                logger.warning("Gemini render of %r failed with %s.", concept.style_name, _describe_error(exc))
+        prompt = build_prompt(concept, fabrics)
+        if cloudflare is not None:
+            try:
+                return RenderedConcept(concept, await _render_cloudflare(http, cloudflare, prompt), provider="cloudflare")
+            except Exception as exc:
+                logger.warning("Cloudflare render of %r failed with %s.", concept.style_name, _describe_error(exc))
         try:
             image = await _render_pollinations(http, prompt, pollinations_key, retry_lock)
         except RenderFailure as exc:
@@ -171,8 +233,4 @@ async def render_concepts(
             return RenderedConcept(concept, None, "The image service could not render this look.")
         return RenderedConcept(concept, image, provider="pollinations")
 
-    try:
-        return await asyncio.gather(*(render(concept) for concept in concepts))
-    finally:
-        if hf is not None:
-            await hf.close()
+    return await asyncio.gather(*(render(concept) for concept in concepts))

@@ -2,7 +2,8 @@ import json
 import re
 from typing import Any
 
-from openai import AsyncOpenAI
+from google import genai
+from google.genai import types
 
 from app.schemas import PipelineError
 
@@ -10,7 +11,7 @@ _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
 
 class TextServiceError(PipelineError):
-    """Any failure of a Pollinations text call; the pipeline answers it with fallback concepts."""
+    """Any failure of a Gemini text call; the pipeline answers it with fallback concepts."""
 
 
 def parse_json_reply(text: str) -> Any:
@@ -29,25 +30,24 @@ def parse_json_reply(text: str) -> Any:
     raise ValueError("no JSON value in reply")
 
 
-async def complete_json(client: AsyncOpenAI, model: str, instructions: str, content: str) -> Any:
-    """Chat-completions call in JSON mode, returning the parsed JSON value (object or array).
-
-    Pollinations' OpenAI-compatible endpoint supports JSON mode but not strict structured outputs,
-    so callers describe the expected shape in `instructions` and validate the result themselves.
-    """
-    system = f"{instructions}\n\nReply with JSON only, no prose or code fences."
+async def generate_json(
+    client: genai.Client, model: str, instructions: str, contents: list[str | types.Part]
+) -> Any:
+    """Gemini call in JSON mode, returning the parsed JSON value (object or array)."""
     try:
-        response = await client.chat.completions.create(
+        response = await client.aio.models.generate_content(
             model=model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
-            response_format={"type": "json_object"},
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=instructions, response_mime_type="application/json"
+            ),
         )
-        text = (response.choices[0].message.content or "") if response.choices else ""
+        text = response.text or ""
         if not text.strip():
             raise TextServiceError("The AI service returned no usable response.")
         return parse_json_reply(text)
     except TextServiceError:
         raise
     except Exception as exc:
-        # APIStatusError (400/413/429/5xx), timeouts, connection errors and invalid JSON all surface as one type.
-        raise TextServiceError(f"Text service call failed: {type(exc).__name__}") from exc
+        # API errors (400/403/429/5xx), timeouts, connection errors and invalid JSON all surface as one type.
+        raise TextServiceError(f"Text service call failed: {type(exc).__name__}: {exc}") from exc

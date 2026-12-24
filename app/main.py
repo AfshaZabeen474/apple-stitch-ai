@@ -13,9 +13,10 @@ if __name__ == "__main__":
 
 import httpx
 import streamlit as st
-from openai import AsyncOpenAI
+from google import genai
+from google.genai import types
 
-from app.config import MAX_FABRICS, MAX_UPLOAD_MB, MISSING_KEY_MESSAGE, TEXT_BASE_URL, Settings, load_config
+from app.config import MAX_FABRICS, MAX_UPLOAD_MB, MISSING_KEY_MESSAGE, Settings, load_config
 from app.schemas import Fabric, PipelineError, RenderedConcept
 from app.services.pipeline import create_looks
 from app.utils.image_helpers import prepare_swatch
@@ -31,14 +32,21 @@ def load_combo(slugs: tuple[str, ...]) -> None:
         st.session_state[f"hint_{index}"] = ""
 
 
+GEMINI_TIMEOUT_MS = 120_000
+
+
 async def generate_looks(settings: Settings, fabrics: list[Fabric]) -> list[RenderedConcept]:
-    async with (
-        AsyncOpenAI(
-            base_url=TEXT_BASE_URL, api_key=settings.api_key or "dummy", timeout=180.0, max_retries=0
-        ) as client,
-        httpx.AsyncClient(follow_redirects=True) as http,
-    ):
-        return await create_looks(client, http, settings, fabrics)
+    gemini = (
+        genai.Client(api_key=settings.api_key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
+        if settings.api_key
+        else None
+    )
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as http:
+            return await create_looks(gemini, http, settings, fabrics)
+    finally:
+        if gemini is not None:
+            await gemini.aio.aclose()
 
 
 def main() -> None:
@@ -79,9 +87,9 @@ def main() -> None:
                 )
                 slots.append((index, photo, preset, hint.strip()))
         st.caption(
-            "An uploaded photo takes priority over a shop roll. Submitting sends the fabric labels and the "
-            "colors read from your photos (not the photos themselves) to Pollinations.ai, and the outfit "
-            "descriptions to Hugging Face or Pollinations.ai."
+            "An uploaded photo takes priority over a shop roll. Submitting sends your fabric photos (resized to "
+            "768 px) and labels to Google Gemini. If Gemini can't render a look, only its text outfit description "
+            "goes to Cloudflare Workers AI or Pollinations.ai."
         )
         submitted = st.form_submit_button("Style My Fabric", type="primary", width="stretch")
 
@@ -113,7 +121,7 @@ def main() -> None:
         return
 
     settings = load_config()
-    if not settings.hf_token:
+    if not settings.api_key:
         st.info(MISSING_KEY_MESSAGE)
 
     try:

@@ -2,14 +2,14 @@ import json
 import logging
 from typing import Any
 
-from openai import AsyncOpenAI
+from google import genai
 from pydantic import ValidationError
 
 from app.config import load_prompt
 from app.schemas import Concept, Fabric, PipelineError, StylistDraft, StylistDrafts
-from app.services.analyzer import summarize_fabrics
+from app.services.analyzer import fabric_names, styling_contents
 from app.services.fallback import get_fallback_concepts
-from app.services.text_llm import complete_json
+from app.services.text_llm import generate_json
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,7 @@ LIST_KEYS = ("concepts", "outfits", "looks")
 
 def stylist_request(fabrics: list[Fabric]) -> str:
     return (
-        f"Fabrics: {summarize_fabrics(fabrics)}. "
+        f"Fabrics: {fabric_names(fabrics)}. Their photos follow in the same order. "
         "Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format. "
         "Return EXACTLY 3 concepts in a JSON object with key 'concepts'."
     )
@@ -57,12 +57,13 @@ def _to_concept(raw: Any, expected_ids: list[str]) -> Concept | None:
     )
 
 
-async def style_fabrics(client: AsyncOpenAI, model: str, fabrics: list[Fabric]) -> list[Concept]:
+async def style_fabrics(client: genai.Client, model: str, fabrics: list[Fabric]) -> list[Concept]:
     instructions = (
         f"{load_prompt('stylist_engine.txt')}\n\nThe JSON object must match this JSON schema:\n"
         f"{json.dumps(StylistDrafts.model_json_schema())}"
     )
-    items = _concept_list(await complete_json(client, model, instructions, stylist_request(fabrics)))
+    contents = styling_contents(fabrics, stylist_request(fabrics))
+    items = _concept_list(await generate_json(client, model, instructions, contents))
 
     expected_ids = sorted(fabric.id for fabric in fabrics)
     concepts: list[Concept] = []

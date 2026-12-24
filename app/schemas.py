@@ -44,4 +44,4 @@ class RenderedConcept:
     concept: Concept
     image: Image.Image | None
     error: str | None = None
-    provider: str | None = None  # "huggingface" or "pollinations" when an image was rendered
+    provider: str | None = None  # "gemini", "cloudflare" or "pollinations" when an image was rendered
