@@ -6,6 +6,7 @@ from base64 import b64decode
 from io import BytesIO
 from pathlib import Path
 from unittest import mock
+from urllib.parse import unquote
 
 import httpx
 from openai import AsyncOpenAI
@@ -14,7 +15,7 @@ from streamlit.testing.v1 import AppTest
 
 from app import config
 from app.schemas import Concept, Fabric, RenderedConcept
-from app.services.generator import MAX_PROMPT_CHARS, PIXAZO_URL, build_prompt, render_concepts
+from app.services.generator import HF_URL, MAX_PROMPT_CHARS, build_prompt, render_concepts
 from app.services.pipeline import create_looks
 from app.utils.image_helpers import prepare_swatch
 from app.utils.share_card import build_share_card
@@ -53,18 +54,6 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             Fabric(id="fabric_1", image_data=prepare_swatch(swatch("blue")), user_hint="Velvet"),
             Fabric(id="fabric_2", image_data=prepare_swatch(swatch("gold"))),
         ]
-        observations = {"fabrics": [
-            {
-                "id": fabric.id,
-                "colors": [color],
-                "motifs": "Solid",
-                "borders": "Not visible",
-                "pattern": "Solid",
-                "texture": "Smooth",
-                "material_and_drape": material,
-            }
-            for fabric, color, material in zip(fabrics, ["blue", "gold"], ["Velvet", "Unknown"])
-        ]}
         first_mapping = [
             {"fabric_id": "fabric_1", "garment_parts": "Bodice"},
             {"fabric_id": "fabric_2", "garment_parts": "Dupatta"},
@@ -75,7 +64,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                 "category": category,
                 "fabric_mapping": mapping,
                 "why_it_works": "The swatches contrast in tone.",
-                "image_prompt": f"Studio portrait of the {name}.",
+                "image_prompt": f"a {name} in velvet.",
             }
             for name, category, mapping in (
                 ("A-line Anarkali", "Ethnic", first_mapping),
@@ -85,70 +74,73 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                 ]),
             )
         ]}
-        render_count = 0
+        text_calls = 0
+        hf_calls = 0
         both_started = asyncio.Event()
-        rendered_photo = swatch("blue")
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal render_count
+            nonlocal text_calls, hf_calls
             body = await request.aread()
             if request.url.host == "text.pollinations.ai":
+                text_calls += 1
                 self.assertEqual(request.url.path, "/openai/v1/chat/completions")
                 self.assertEqual(request.headers["authorization"], f"Bearer {pollinations_key}")
+                self.assertNotIn(b"base64", body)
                 payload = json.loads(body)
                 self.assertEqual(payload["model"], "openai")
                 self.assertEqual(payload["response_format"], {"type": "json_object"})
                 system, user = payload["messages"]
-                if '"FabricAnalysis"' in system["content"]:
-                    content = user["content"]
-                    self.assertEqual(len(content), 4)
-                    for index, fabric in enumerate(fabrics):
-                        self.assertEqual(json.loads(content[index * 2]["text"]), {
-                            "id": fabric.id, "user_hint": fabric.user_hint,
-                        })
-                        self.assertEqual(content[index * 2 + 1]["image_url"]["url"], fabric.image_data)
-                    return chat_response(observations)
-
                 self.assertIn('"StylistDrafts"', system["content"])
-                self.assertEqual(json.loads(user["content"]), {
-                    "observations": observations["fabrics"],
-                    "shopkeeper_hints": {"fabric_1": "Velvet", "fabric_2": ""},
-                })
+                self.assertEqual(
+                    user["content"],
+                    "Fabrics: fabric_1 = Velvet (royal blue); fabric_2 = unlabeled (mustard yellow). "
+                    "Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format.",
+                )
                 return chat_response(drafts)
 
-            if request.url.host == "cdn.test":
-                self.assertNotIn("ocp-apim-subscription-key", request.headers)
-                return httpx.Response(200, content=rendered_photo, headers={"content-type": "image/png"})
-            prompt = json.loads(body)["prompt"]
-            self.assertEqual(str(request.url), PIXAZO_URL)
-            self.assertEqual(request.method, "POST")
-            self.assertEqual(request.headers["ocp-apim-subscription-key"], "pz_test")
-            self.assertEqual(request.headers["authorization"], "Bearer pz_test")
-            payload = json.loads(body)
-            self.assertEqual((payload["width"], payload["height"], payload["num_steps"]), (832, 1216, 4))
-            self.assertTrue(prompt.startswith("High-end Indian boutique catalog lookbook photograph"))
-            self.assertTrue(prompt.endswith("85mm portrait lens, 8k resolution, photorealistic."))
+            if request.url.host == "image.pollinations.ai":
+                self.assertEqual(request.method, "GET")
+                self.assertEqual(request.headers["authorization"], f"Bearer {pollinations_key}")
+                self.assertEqual(
+                    (request.url.params["width"], request.url.params["height"], request.url.params["model"],
+                     request.url.params["nologo"]),
+                    ("832", "1216", "flux", "true"),
+                )
+                self.assertIn("Column Gown", unquote(request.url.path))
+                return httpx.Response(429, json={"error": "Test rate limit"})
 
-            render_count += 1
-            if render_count == 2:
+            self.assertEqual(str(request.url), HF_URL)
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.headers["authorization"], "Bearer hf_test")
+            payload = json.loads(body)
+            prompt = payload["inputs"]
+            self.assertEqual(payload["parameters"]["width"], 832)
+            self.assertEqual(payload["parameters"]["height"], 1216)
+            self.assertTrue(prompt.startswith("Editorial catalog photograph of an Indian woman wearing a "))
+            self.assertTrue(prompt.endswith("85mm lens, photorealistic, 8k resolution."))
+
+            hf_calls += 1
+            if hf_calls == 2:
                 both_started.set()
             await asyncio.wait_for(both_started.wait(), timeout=5)
 
             if "Column Gown" in prompt:
                 self.assertIn("fabric placement: Velvet: Skirt; fabric 2: Sleeves;", prompt)
-                return httpx.Response(429, json={"error": "Test rate limit"})
+                return httpx.Response(401, json={"error": "Invalid credentials"})
             self.assertIn("fabric placement: Velvet: Bodice; fabric 2: Dupatta;", prompt)
-            return httpx.Response(200, json={"output": "https://cdn.test/look.png", "model_used": "flux-2-klein-4b"})
+            return httpx.Response(200, content=swatch("blue"), headers={"content-type": "image/png"})
 
-        settings = config.Settings(pollinations_key, "pz_test")
+        settings = config.Settings(pollinations_key, "hf_test")
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http, \
                 AsyncOpenAI(
                     base_url=config.TEXT_BASE_URL, api_key=pollinations_key, http_client=http, max_retries=0
                 ) as client:
             with mock.patch("app.services.generator._sleep", no_sleep):
-                return await create_looks(client, http, settings, fabrics)
+                looks = await create_looks(client, http, settings, fabrics)
+        self.assertEqual(text_calls, 1)
+        return looks
 
-    async def test_parallel_renders_preserve_placement_and_partial_success(self):
+    async def test_parallel_renders_fall_back_to_pollinations_per_look(self):
         with self.assertLogs("app.services.generator", "WARNING"):
             looks = await self.run_workflow(pollinations_key="sk_test")
         self.assertEqual([look.concept.style_name for look in looks], ["A-line Anarkali", "Column Gown"])
@@ -166,7 +158,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         prompt = build_prompt(concept, [Fabric(id="fabric_1", image_data="", user_hint="Velvet")])
         self.assertLessEqual(len(prompt), MAX_PROMPT_CHARS)
         self.assertIn("fabric placement: Velvet: Skirt;", prompt)
-        self.assertTrue(prompt.endswith("photorealistic."))
+        self.assertTrue(prompt.endswith("8k resolution."))
 
     async def test_busy_gateway_is_retried_until_every_look_renders(self):
         fabrics = [Fabric(id="fabric_1", image_data="", user_hint="Velvet")]
@@ -180,12 +172,12 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
 
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal calls
-            if request.url.host == "cdn.test":
-                return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
+            self.assertEqual(request.url.host, "image.pollinations.ai")
+            self.assertNotIn("authorization", request.headers)
             calls += 1
             if calls in (2, 3):
                 return httpx.Response(503, json={"error": "Busy"}, headers={"retry-after": "5"})
-            return httpx.Response(200, json={"output": "https://cdn.test/look.png"})
+            return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
 
         async def fake_sleep(seconds: float) -> None:
             delays.append(seconds)
@@ -193,7 +185,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch("app.services.generator._sleep", fake_sleep):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-                looks = await render_concepts(http, fabrics, concepts, api_key="pz_test")
+                looks = await render_concepts(http, fabrics, concepts, hf_token=None)
         self.assertEqual([look.error for look in looks], [None, None, None])
         self.assertTrue(all(look.image.convert("RGB").getpixel((0, 0)) == (255, 0, 0) for look in looks))
         self.assertEqual(calls, 5)
@@ -207,19 +199,26 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             for name in ("Good look", "Broken look")
         ]
 
+        hosts = []
+
         async def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.host == "cdn.test":
-                return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
-            if "Broken look" in json.loads(await request.aread())["prompt"]:
+            hosts.append(request.url.host)
+            if str(request.url) == HF_URL:
+                raise httpx.ConnectError("name does not resolve", request=request)
+            if "Broken" in str(request.url) or b"Broken" in request.content:
                 raise httpx.ReadTimeout("timed out", request=request)
-            return httpx.Response(200, json={"output": "https://cdn.test/look.png"})
+            return httpx.Response(200, content=swatch("red"), headers={"content-type": "image/png"})
 
         with mock.patch("app.services.generator._sleep", no_sleep), self.assertLogs("app.services.generator"):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-                good, broken = await render_concepts(http, fabrics, concepts, api_key="pz_test")
+                good, broken = await render_concepts(http, fabrics, concepts, hf_token="hf_test")
         self.assertIsInstance(good.image, Image.Image)
         self.assertIsNone(broken.image)
         self.assertEqual(broken.error, "The image service could not render this look.")
+        # Each look tries the requested endpoint once, then the router; only the broken look reaches Pollinations.
+        self.assertEqual(hosts.count("api-inference.huggingface.co"), 2)
+        self.assertIn("router.huggingface.co", hosts)
+        self.assertIn("image.pollinations.ai", hosts)
 
     async def test_text_failures_fall_back_to_house_concepts(self):
         fabrics = [
@@ -238,26 +237,16 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
 
             async def handler(request: httpx.Request) -> httpx.Response:
                 if request.url.host == "text.pollinations.ai":
-                    payload = json.loads(await request.aread())
-                    if '"FabricAnalysis"' in payload["messages"][0]["content"]:
-                        if text_reply.status_code != 200:
-                            return text_reply
-                        return chat_response({"fabrics": [
-                            {"id": f.id, "colors": ["red"], "motifs": "", "borders": "", "pattern": "",
-                             "texture": "", "material_and_drape": ""} for f in fabrics
-                        ]})
                     return text_reply
-                if request.url.host == "cdn.test":
-                    return httpx.Response(200, content=swatch("blue"), headers={"content-type": "image/png"})
-                prompts.append(json.loads(await request.aread())["prompt"])
-                return httpx.Response(200, json={"output": "https://cdn.test/look.png"})
+                prompts.append(unquote(request.url.path))
+                return httpx.Response(200, content=swatch("blue"), headers={"content-type": "image/png"})
 
             with self.subTest(case), self.assertLogs("app.services.pipeline", "WARNING"):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http, \
                         AsyncOpenAI(
                             base_url=config.TEXT_BASE_URL, api_key="sk_test", http_client=http, max_retries=0
                         ) as client:
-                    looks = await create_looks(client, http, config.Settings("sk_test", "pz_test"), fabrics)
+                    looks = await create_looks(client, http, config.Settings("sk_test"), fabrics)
                 self.assertEqual([look.concept.style_name for look in looks], [
                     "A-Line Embroidered Kurti Suit",
                     "Festive Anarkali with Draped Dupatta",
@@ -268,7 +257,6 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(sorted(look.concept.fabric_mapping), ["fabric_1", "fabric_2"])
                 self.assertEqual(len(prompts), 3)
                 self.assertTrue(all("red Katan Silk" in p and "gold fabric" in p for p in prompts))
-
 
 class UploadAndDisplayTest(unittest.TestCase):
     def test_resizes_swatch_and_removes_metadata(self):
@@ -310,33 +298,42 @@ class UploadAndDisplayTest(unittest.TestCase):
     def test_api_keys_prefer_secrets_then_environment(self):
         no_secrets_file = mock.Mock(get=mock.Mock(side_effect=FileNotFoundError))
         cases = (
-            ({"PIXAZO_API_KEY": " pz-cloud "}, "pz-env", "pz-cloud"),
-            (no_secrets_file, "pz-env", "pz-env"),
+            ({"HF_TOKEN": " hf-cloud "}, "hf-env", "hf-cloud"),
+            (no_secrets_file, "hf-env", "hf-env"),
             (no_secrets_file, None, None),
         )
         for secrets, env_key, expected in cases:
             with self.subTest(expected=expected), mock.patch.dict(os.environ), \
                     mock.patch.object(config.st, "secrets", secrets), \
                     mock.patch.object(config, "load_dotenv"):
-                os.environ.pop("PIXAZO_API_KEY", None)
+                os.environ.pop("HF_TOKEN", None)
                 os.environ["POLLINATIONS_API_KEY"] = "sk-text"
                 if env_key:
-                    os.environ["PIXAZO_API_KEY"] = env_key
+                    os.environ["HF_TOKEN"] = env_key
                 settings = config.load_config()
-                self.assertEqual(settings.pixazo_api_key, expected)
-                self.assertEqual(os.environ.get("PIXAZO_API_KEY"), expected)
+                self.assertEqual(settings.hf_token, expected)
+                self.assertEqual(os.environ.get("HF_TOKEN"), expected)
                 self.assertEqual(settings.api_key, "sk-text")
 
-    def test_missing_pixazo_key_blocks_generation(self):
-        with mock.patch.dict(os.environ, {"PIXAZO_API_KEY": "", "POLLINATIONS_API_KEY": "sk-text"}), \
+    def test_missing_hf_token_still_generates_with_notice(self):
+        async def fake_create_looks(client, http, settings, fabrics):
+            self.assertIsNone(settings.hf_token)
+            concept = Concept(
+                style_name="Kurti", category="Ethnic", fabric_mapping={"fabric_1": "Body", "fabric_2": "Dupatta"},
+                why_it_works="Contrast.", image_prompt="a kurti",
+            )
+            return [RenderedConcept(concept, Image.new("RGB", (64, 96), "blue"))]
+
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "", "POLLINATIONS_API_KEY": ""}), \
                 mock.patch.object(config, "load_dotenv"), \
-                mock.patch("app.services.pipeline.create_looks") as create_looks_mock:
+                mock.patch("app.services.pipeline.create_looks", fake_create_looks):
             app = AppTest.from_file(ENTRY, default_timeout=30).run()
             app.button[0].click().run()
             app.button[-1].click().run()
         self.assertFalse(app.exception)
-        self.assertEqual([e.value for e in app.error], [config.MISSING_KEY_MESSAGE])
-        create_looks_mock.assert_not_called()
+        self.assertFalse(app.error)
+        self.assertEqual([i.value for i in app.info], [config.MISSING_KEY_MESSAGE])
+        self.assertEqual(app.header[-1].value, "Your outfit concepts")
 
     def test_demo_combo_submits_presets_and_offers_share_card(self):
         async def fake_create_looks(client, http, settings, fabrics):
@@ -351,7 +348,7 @@ class UploadAndDisplayTest(unittest.TestCase):
                 RenderedConcept(concept.model_copy(update={"style_name": "Gown"}), None, "Render failed."),
             ]
 
-        with mock.patch.dict(os.environ, {"PIXAZO_API_KEY": "test-key"}), \
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "test-token"}), \
                 mock.patch("app.services.pipeline.create_looks", fake_create_looks):
             app = AppTest.from_file(ENTRY, default_timeout=30).run()
             app.button[0].click().run()

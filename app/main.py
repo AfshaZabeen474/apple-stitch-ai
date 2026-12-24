@@ -79,8 +79,9 @@ def main() -> None:
                 )
                 slots.append((index, photo, preset, hint.strip()))
         st.caption(
-            "An uploaded photo takes priority over a shop roll. Submitting sends the swatch photos and "
-            "labels to Pollinations.ai, and the outfit descriptions to Pixazo. Upload fabric photos only."
+            "An uploaded photo takes priority over a shop roll. Submitting sends the fabric labels and the "
+            "colors read from your photos (not the photos themselves) to Pollinations.ai, and the outfit "
+            "descriptions to Hugging Face or Pollinations.ai."
         )
         submitted = st.form_submit_button("Style My Fabric", type="primary", width="stretch")
 
@@ -112,9 +113,8 @@ def main() -> None:
         return
 
     settings = load_config()
-    if not settings.pixazo_api_key:
-        st.error(MISSING_KEY_MESSAGE)
-        return
+    if not settings.hf_token:
+        st.info(MISSING_KEY_MESSAGE)
 
     try:
         with st.spinner("Styling your fabrics and rendering your looks. This can take a few minutes."):

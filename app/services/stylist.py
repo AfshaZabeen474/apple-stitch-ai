@@ -1,24 +1,21 @@
-import json
-
 from openai import AsyncOpenAI
 
 from app.config import load_prompt
-from app.schemas import Concept, Fabric, FabricAnalysis, PipelineError, StylistDrafts
+from app.schemas import Concept, Fabric, PipelineError, StylistDrafts
+from app.services.analyzer import summarize_fabrics
 from app.services.text_llm import complete_json
 
 
-async def style_fabrics(
-    client: AsyncOpenAI, model: str, fabrics: list[Fabric], analysis: FabricAnalysis
-) -> list[Concept]:
+def stylist_request(fabrics: list[Fabric]) -> str:
+    return (
+        f"Fabrics: {summarize_fabrics(fabrics)}. "
+        "Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format."
+    )
+
+
+async def style_fabrics(client: AsyncOpenAI, model: str, fabrics: list[Fabric]) -> list[Concept]:
     drafts = await complete_json(
-        client,
-        model,
-        load_prompt("stylist_engine.txt"),
-        json.dumps({
-            "observations": analysis.model_dump(mode="json")["fabrics"],
-            "shopkeeper_hints": {fabric.id: fabric.user_hint for fabric in fabrics},
-        }),
-        StylistDrafts,
+        client, model, load_prompt("stylist_engine.txt"), stylist_request(fabrics), StylistDrafts
     )
     if not 2 <= len(drafts.concepts) <= 3:
         raise PipelineError("The stylist did not return 2 or 3 outfit concepts.")

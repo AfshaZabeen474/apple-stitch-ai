@@ -38,13 +38,16 @@ def _setting(name: str) -> str | None:
 
 
 TEXT_BASE_URL = "https://text.pollinations.ai/openai/v1"
-MISSING_KEY_MESSAGE = "PIXAZO_API_KEY is not set. Add it to Secrets on Streamlit Cloud or to your local .env file."
+MISSING_KEY_MESSAGE = (
+    "HF_TOKEN is not set, so looks will render on the free Pollinations.ai service, which can be slower. "
+    "Add HF_TOKEN to Secrets on Streamlit Cloud or to your local .env file."
+)
 
 
 @dataclass(frozen=True)
 class Settings:
-    api_key: str | None = None  # Pollinations text key (optional; text failures fall back to house concepts).
-    pixazo_api_key: str | None = None  # Required for image generation.
+    api_key: str | None = None  # Pollinations key (optional; text and image calls also work anonymously).
+    hf_token: str | None = None  # Hugging Face token for FLUX.1-schnell; without it images use Pollinations.
     text_model: str = "openai"
     max_fabrics: int = MAX_FABRICS
     max_upload_mb: int = MAX_UPLOAD_MB
@@ -52,11 +55,11 @@ class Settings:
 
 def load_config() -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
-    keys = {name: _setting(name) for name in ("POLLINATIONS_API_KEY", "PIXAZO_API_KEY")}
+    keys = {name: _setting(name) for name in ("POLLINATIONS_API_KEY", "HF_TOKEN")}
     for name, value in keys.items():
         if value:
             os.environ[name] = value
-    return Settings(api_key=keys["POLLINATIONS_API_KEY"], pixazo_api_key=keys["PIXAZO_API_KEY"])
+    return Settings(api_key=keys["POLLINATIONS_API_KEY"], hf_token=keys["HF_TOKEN"])
 
 
 def load_prompt(name: str) -> str:

@@ -14,20 +14,6 @@ class Fabric(BaseModel):
     user_hint: str = ""
 
 
-class FabricObservation(BaseModel):
-    id: str
-    colors: list[str]
-    motifs: str
-    borders: str
-    pattern: str
-    texture: str
-    material_and_drape: str
-
-
-class FabricAnalysis(BaseModel):
-    fabrics: list[FabricObservation]
-
-
 class FabricPlacement(BaseModel):
     fabric_id: str
     garment_parts: str

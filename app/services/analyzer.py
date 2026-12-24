@@ -1,27 +1,19 @@
-import json
-from typing import Any
+from app.schemas import Fabric
+from app.utils.image_helpers import dominant_colors
 
-from openai import AsyncOpenAI
-
-from app.config import load_prompt
-from app.schemas import Fabric, FabricAnalysis, PipelineError
-from app.services.text_llm import complete_json
+MAX_HINT_CHARS = 60
 
 
-async def analyze_fabrics(
-    client: AsyncOpenAI, model: str, fabrics: list[Fabric]
-) -> FabricAnalysis:
-    content: list[dict[str, Any]] = []
+def summarize_fabrics(fabrics: list[Fabric]) -> str:
+    """Short text-only fabric summary (ID, label, swatch colors) for the text API.
+
+    Swatch photos are never sent: base64 images blew past Pollinations' 16,000-character limit (HTTP 413).
+    """
+    parts = []
     for fabric in fabrics:
-        content.extend([
-            {
-                "type": "text",
-                "text": json.dumps({"id": fabric.id, "user_hint": fabric.user_hint}),
-            },
-            {"type": "image_url", "image_url": {"url": fabric.image_data, "detail": "high"}},
-        ])
-
-    analysis = await complete_json(client, model, load_prompt("fabric_analysis.txt"), content, FabricAnalysis)
-    if sorted(item.id for item in analysis.fabrics) != sorted(f.id for f in fabrics):
-        raise PipelineError("Fabric analysis did not match the uploaded swatches.")
-    return analysis
+        hint = " ".join(fabric.user_hint.split())
+        if len(hint) > MAX_HINT_CHARS:
+            hint = hint[:MAX_HINT_CHARS].rsplit(" ", 1)[0]
+        colors = dominant_colors(fabric.image_data)
+        parts.append(f"{fabric.id} = {hint or 'unlabeled'}" + (f" ({', '.join(colors)})" if colors else ""))
+    return "; ".join(parts)

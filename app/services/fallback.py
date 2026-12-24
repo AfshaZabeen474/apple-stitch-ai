@@ -1,26 +1,11 @@
 """House outfit concepts used when the text styling service is unavailable."""
 
 import re
-from base64 import b64decode
-from io import BytesIO
-
-from PIL import Image
 
 from app.schemas import Concept, Fabric
+from app.utils.image_helpers import NAMED_COLORS, dominant_colors
 
-_COLORS = {
-    "black": (20, 20, 20), "charcoal grey": (70, 70, 75), "silver grey": (170, 170, 175),
-    "ivory": (240, 234, 214), "white": (250, 250, 250), "beige": (215, 195, 160),
-    "gold": (205, 165, 60), "mustard yellow": (215, 175, 40), "lemon yellow": (245, 230, 90),
-    "orange": (235, 130, 40), "rust": (170, 80, 40), "brown": (110, 70, 40),
-    "red": (200, 30, 40), "maroon": (110, 20, 35), "rani pink": (215, 40, 120),
-    "blush pink": (240, 185, 190), "peach": (245, 180, 140), "purple": (110, 50, 140),
-    "lavender": (180, 160, 215), "navy blue": (25, 35, 90), "royal blue": (40, 80, 190),
-    "sky blue": (135, 195, 235), "teal": (20, 120, 120), "emerald green": (20, 130, 70),
-    "bottle green": (20, 75, 45), "olive green": (110, 115, 50), "mint green": (165, 220, 185),
-}
-
-_COLOR_WORDS = {name.split()[-1] for name in _COLORS} | {
+_COLOR_WORDS = {name.split()[-1] for name in NAMED_COLORS} | {
     "silver", "cream", "golden", "navy", "magenta", "wine", "mauve", "indigo", "turquoise", "coral",
     "copper", "mustard", "fuchsia", "multicolor", "multicolour",
 }
@@ -63,24 +48,11 @@ _LOOKS = (
 )
 
 
-def _dominant_color(image_data: str) -> str:
-    try:
-        raw = b64decode(image_data.split(",", 1)[-1])
-        with Image.open(BytesIO(raw)) as image:
-            small = image.convert("RGB").resize((48, 48))
-    except (ValueError, OSError, Image.DecompressionBombError):
-        return ""
-    palette = small.quantize(colors=4)
-    _, index = max(palette.getcolors())
-    r, g, b = palette.getpalette()[index * 3:index * 3 + 3]
-    return min(_COLORS, key=lambda name: sum((c - t) ** 2 for c, t in zip((r, g, b), _COLORS[name])))
-
-
 def _describe(fabric: Fabric, number: int) -> str:
     hint = fabric.user_hint.strip()
     if hint and _COLOR_WORDS & set(re.findall(r"[a-z]+", hint.lower())):
         return hint
-    color = _dominant_color(fabric.image_data)
+    color = next(iter(dominant_colors(fabric.image_data, limit=1)), "")
     if hint:
         return f"{color} {hint}" if color else hint
     return f"{color} fabric" if color else f"fabric {number}"
