@@ -1,45 +1,85 @@
+import json
+import logging
+from typing import Any
+
 from openai import AsyncOpenAI
+from pydantic import ValidationError
 
 from app.config import load_prompt
-from app.schemas import Concept, Fabric, PipelineError, StylistDrafts
+from app.schemas import Concept, Fabric, PipelineError, StylistDraft, StylistDrafts
 from app.services.analyzer import summarize_fabrics
+from app.services.fallback import get_fallback_concepts
 from app.services.text_llm import complete_json
+
+logger = logging.getLogger(__name__)
+
+CONCEPT_COUNT = 3
+LIST_KEYS = ("concepts", "outfits", "looks")
 
 
 def stylist_request(fabrics: list[Fabric]) -> str:
     return (
         f"Fabrics: {summarize_fabrics(fabrics)}. "
-        "Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format."
+        "Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format. "
+        "Return EXACTLY 3 concepts in a JSON object with key 'concepts'."
+    )
+
+
+def _concept_list(reply: Any) -> list[Any]:
+    if isinstance(reply, list):
+        return reply
+    if isinstance(reply, dict):
+        for key in LIST_KEYS:
+            if isinstance(reply.get(key), list):
+                return reply[key]
+    return []
+
+
+def _to_concept(raw: Any, expected_ids: list[str]) -> Concept | None:
+    """A validated concept, or None if the item is malformed, incomplete, or doesn't map every fabric once."""
+    try:
+        draft = StylistDraft.model_validate(raw)
+    except ValidationError:
+        return None
+    if sorted(p.fabric_id for p in draft.fabric_mapping) != expected_ids:
+        return None
+    if not all(value.strip() for value in (
+        draft.style_name, draft.category, draft.why_it_works, draft.image_prompt,
+        *(placement.garment_parts for placement in draft.fabric_mapping),
+    )):
+        return None
+    return Concept(
+        style_name=draft.style_name.strip(),
+        category=draft.category.strip(),
+        fabric_mapping={p.fabric_id: p.garment_parts for p in draft.fabric_mapping},
+        why_it_works=draft.why_it_works,
+        image_prompt=draft.image_prompt,
     )
 
 
 async def style_fabrics(client: AsyncOpenAI, model: str, fabrics: list[Fabric]) -> list[Concept]:
-    drafts = await complete_json(
-        client, model, load_prompt("stylist_engine.txt"), stylist_request(fabrics), StylistDrafts
+    instructions = (
+        f"{load_prompt('stylist_engine.txt')}\n\nThe JSON object must match this JSON schema:\n"
+        f"{json.dumps(StylistDrafts.model_json_schema())}"
     )
-    if not 2 <= len(drafts.concepts) <= 3:
-        raise PipelineError("The stylist did not return 2 or 3 outfit concepts.")
+    items = _concept_list(await complete_json(client, model, instructions, stylist_request(fabrics)))
 
     expected_ids = sorted(fabric.id for fabric in fabrics)
-    concepts = []
+    concepts: list[Concept] = []
     names: set[str] = set()
-    for draft in drafts.concepts:
-        if sorted(p.fabric_id for p in draft.fabric_mapping) != expected_ids:
-            raise PipelineError("A stylist concept did not map each uploaded fabric exactly once.")
-        name = draft.style_name.strip().casefold()
-        if name in names:
-            raise PipelineError("The stylist returned duplicate outfit names.")
-        names.add(name)
-        if not all(value.strip() for value in (
-            draft.style_name, draft.category, draft.why_it_works, draft.image_prompt,
-            *(placement.garment_parts for placement in draft.fabric_mapping),
-        )):
-            raise PipelineError("The stylist returned an incomplete outfit concept.")
-        concepts.append(Concept(
-            style_name=draft.style_name,
-            category=draft.category,
-            fabric_mapping={p.fabric_id: p.garment_parts for p in draft.fabric_mapping},
-            why_it_works=draft.why_it_works,
-            image_prompt=draft.image_prompt,
-        ))
+    for item in items:
+        concept = _to_concept(item, expected_ids)
+        if concept is None or concept.style_name.casefold() in names:
+            continue
+        names.add(concept.style_name.casefold())
+        concepts.append(concept)
+    logger.info("Stylist returned %d concepts, %d valid.", len(items), len(concepts))
+
+    if not concepts:
+        raise PipelineError("The stylist returned no valid outfit concepts.")
+    concepts = concepts[:CONCEPT_COUNT]
+    if len(concepts) < CONCEPT_COUNT:
+        fillers = [c for c in get_fallback_concepts(fabrics) if c.style_name.casefold() not in names]
+        logger.info("Filling %d of %d looks with house concepts.", CONCEPT_COUNT - len(concepts), CONCEPT_COUNT)
+        concepts += fillers[:CONCEPT_COUNT - len(concepts)]
     return concepts

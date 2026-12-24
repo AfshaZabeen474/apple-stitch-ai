@@ -5,30 +5,26 @@ from io import BytesIO
 from urllib.parse import quote
 
 import httpx
+from huggingface_hub import AsyncInferenceClient
 from PIL import Image, UnidentifiedImageError
 
 from app.schemas import Concept, Fabric, RenderedConcept
 
 logger = logging.getLogger(__name__)
 
-HF_URL = "https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-schnell"
-# Hugging Face now serves the same model through its router; used only when HF_URL's host can't be reached.
-HF_ROUTER_URL = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+HF_MODEL = "black-forest-labs/FLUX.1-schnell"
+HF_TIMEOUT = 60.0
 POLLINATIONS_IMAGE_URL = "https://image.pollinations.ai/prompt/{prompt}?width=832&height=1216&model=flux&nologo=true"
 WIDTH, HEIGHT = 832, 1216
-NUM_STEPS = 4
 MAX_PROMPT_CHARS = 1500  # Keeps the Pollinations GET URL a safe length.
 CATALOG_TEMPLATE = (
     "Editorial catalog photograph of an Indian woman wearing {prompt}, crisp zari embroidery, "
     "authentic silk/cotton fabric drape, natural studio lighting, 85mm lens, photorealistic, 8k resolution."
 )
-HF_TIMEOUT = httpx.Timeout(60.0, connect=15.0)
 POLLINATIONS_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
-HF_ATTEMPTS = 2  # One retry (e.g. a 503 while the model loads), then Pollinations takes over.
 POLLINATIONS_ATTEMPTS = 4
-HF_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 # Pollinations' anonymous tier answers 402 with Retry-After when it is queueing requests.
-POLLINATIONS_RETRY_STATUSES = HF_RETRY_STATUSES | {402}
+POLLINATIONS_RETRY_STATUSES = frozenset({402, 429, 500, 502, 503, 504})
 MAX_RETRY_DELAY = 30.0
 _sleep = asyncio.sleep
 
@@ -60,12 +56,12 @@ def _failure_message(status: int) -> str:
     return "The image service could not render this look."
 
 
-def _retry_delay(response: httpx.Response | None, attempt: int, statuses: frozenset[int]) -> float | None:
+def _retry_delay(response: httpx.Response | None, attempt: int) -> float | None:
     """Seconds to wait before retrying, or None when the failure is not transient."""
     fallback = 2.0 * 2**attempt
     if response is None:
         return fallback
-    if response.status_code not in statuses:
+    if response.status_code not in POLLINATIONS_RETRY_STATUSES:
         return None
     try:
         delay = float(response.headers.get("retry-after") or fallback)
@@ -75,25 +71,16 @@ def _retry_delay(response: httpx.Response | None, attempt: int, statuses: frozen
 
 
 async def _send_with_retries(
-    send: Callable[[], Awaitable[httpx.Response]],
-    retry_lock: asyncio.Lock,
-    *,
-    attempts: int,
-    statuses: frozenset[int],
-    retry_connect_errors: bool = True,
+    send: Callable[[], Awaitable[httpx.Response]], retry_lock: asyncio.Lock
 ) -> httpx.Response:
     async def attempt_once() -> httpx.Response | httpx.TransportError:
         try:
             return await send()
-        except httpx.ConnectError as exc:
-            if not retry_connect_errors:
-                raise
-            return exc
         except httpx.TransportError as exc:
             return exc
 
     delay = 0.0
-    for attempt in range(attempts):
+    for attempt in range(POLLINATIONS_ATTEMPTS):
         if attempt:
             # Retries go out one at a time so throttled looks don't keep colliding.
             async with retry_lock:
@@ -102,14 +89,14 @@ async def _send_with_retries(
         else:
             result = await attempt_once()
 
-        last_attempt = attempt == attempts - 1
+        last_attempt = attempt == POLLINATIONS_ATTEMPTS - 1
         if isinstance(result, httpx.TransportError):
             if last_attempt:
                 raise result
-            delay = _retry_delay(None, attempt, statuses)
+            delay = _retry_delay(None, attempt)
             logger.info("Image request failed (%s); retrying in %.0f s.", type(result).__name__, delay)
             continue
-        retry_delay = None if result.status_code == 200 or last_attempt else _retry_delay(result, attempt, statuses)
+        retry_delay = None if result.status_code == 200 or last_attempt else _retry_delay(result, attempt)
         if retry_delay is None:
             return result
         delay = retry_delay
@@ -126,27 +113,17 @@ def _decode(data: bytes) -> Image.Image:
     return image
 
 
-async def _render_hf(http: httpx.AsyncClient, prompt: str, hf_token: str, retry_lock: asyncio.Lock) -> Image.Image:
-    headers = {"Authorization": f"Bearer {hf_token}"}
-    payload = {
-        "inputs": prompt,
-        "parameters": {"width": WIDTH, "height": HEIGHT, "num_inference_steps": NUM_STEPS},
-    }
-    def send(url: str) -> Callable[[], Awaitable[httpx.Response]]:
-        return lambda: http.post(url, headers=headers, json=payload, timeout=HF_TIMEOUT)
+def _describe_error(exc: BaseException) -> str:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    message = " ".join(str(exc).split())[:300]
+    return f"{type(exc).__name__}" + (f" (HTTP {status})" if status else "") + (f": {message}" if message else "")
 
-    try:
-        response = await _send_with_retries(
-            send(HF_URL), retry_lock, attempts=HF_ATTEMPTS, statuses=HF_RETRY_STATUSES, retry_connect_errors=False
-        )
-    except httpx.ConnectError as exc:
-        logger.info("%s is unreachable (%s); using the Hugging Face router.", HF_URL, type(exc).__name__)
-        response = await _send_with_retries(
-            send(HF_ROUTER_URL), retry_lock, attempts=HF_ATTEMPTS, statuses=HF_RETRY_STATUSES
-        )
-    if response.status_code != 200:
-        raise RenderFailure(f"Hugging Face returned HTTP {response.status_code}")
-    return _decode(response.content)
+
+async def _render_hf(hf: AsyncInferenceClient, prompt: str) -> Image.Image:
+    image = await hf.text_to_image(prompt, model=HF_MODEL, width=WIDTH, height=HEIGHT)
+    if not isinstance(image, Image.Image):
+        raise RenderFailure("Hugging Face did not return a picture.")
+    return image
 
 
 async def _render_pollinations(
@@ -155,10 +132,7 @@ async def _render_pollinations(
     url = POLLINATIONS_IMAGE_URL.format(prompt=quote(prompt, safe=""))
     headers = {"Authorization": f"Bearer {pollinations_key}"} if pollinations_key else {}
     response = await _send_with_retries(
-        lambda: http.get(url, headers=headers, timeout=POLLINATIONS_TIMEOUT),
-        retry_lock,
-        attempts=POLLINATIONS_ATTEMPTS,
-        statuses=POLLINATIONS_RETRY_STATUSES,
+        lambda: http.get(url, headers=headers, timeout=POLLINATIONS_TIMEOUT), retry_lock
     )
     if response.status_code != 200:
         logger.warning("Pollinations.ai image returned HTTP %d.", response.status_code)
@@ -176,15 +150,17 @@ async def render_concepts(
 ) -> list[RenderedConcept]:
     """Render every look concurrently: Hugging Face FLUX.1-schnell first, Pollinations.ai as the fallback."""
     retry_lock = asyncio.Lock()
+    hf = AsyncInferenceClient(provider="auto", api_key=hf_token, timeout=HF_TIMEOUT) if hf_token else None
 
     async def render(concept: Concept) -> RenderedConcept:
         prompt = build_prompt(concept, fabrics)
-        if hf_token:
+        if hf is not None:
             try:
-                return RenderedConcept(concept, await _render_hf(http, prompt, hf_token, retry_lock))
-            except (RenderFailure, httpx.HTTPError) as exc:
+                return RenderedConcept(concept, await _render_hf(hf, prompt), provider="huggingface")
+            except Exception as exc:
                 logger.warning(
-                    "Hugging Face render failed (%s); falling back to Pollinations.ai.", str(exc) or type(exc).__name__
+                    "Hugging Face render of %r failed with %s; falling back to Pollinations.ai.",
+                    concept.style_name, _describe_error(exc),
                 )
         try:
             image = await _render_pollinations(http, prompt, pollinations_key, retry_lock)
@@ -193,6 +169,10 @@ async def render_concepts(
         except httpx.HTTPError as exc:
             logger.warning("Image request failed (%s).", type(exc).__name__)
             return RenderedConcept(concept, None, "The image service could not render this look.")
-        return RenderedConcept(concept, image)
+        return RenderedConcept(concept, image, provider="pollinations")
 
-    return await asyncio.gather(*(render(concept) for concept in concepts))
+    try:
+        return await asyncio.gather(*(render(concept) for concept in concepts))
+    finally:
+        if hf is not None:
+            await hf.close()

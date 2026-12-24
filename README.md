@@ -1,6 +1,6 @@
 # Apple Stitch AI
 
-A Streamlit boutique prototype for Apple Cut Piece Center. Upload one to three photos of matching fabric swatches, add optional fabric labels, and select **Style My Fabric**. The app analyzes the swatches, proposes two or three distinct women's wear outfits, and renders the looks in parallel. Each card explains the styling and where each fabric goes. If an individual render fails, its styling card still appears.
+A Streamlit boutique prototype for Apple Cut Piece Center. Upload one to three photos of matching fabric swatches, add optional fabric labels, and select **Style My Fabric**. The app analyzes the swatches, proposes three distinct women's wear outfits, and renders the looks in parallel. Each card explains the styling and where each fabric goes. If an individual render fails, its styling card still appears.
 
 ## Run locally (Windows PowerShell)
 
@@ -15,14 +15,14 @@ Copy-Item .env.example .env
 Optionally set `HF_TOKEN` in `.env` to a [Hugging Face access token](https://huggingface.co/settings/tokens) with permission to call Inference Providers; it renders looks with FLUX.1-schnell. Without it, or if a Hugging Face render fails, the app uses the free Pollinations.ai image service instead. Optionally set `POLLINATIONS_API_KEY` (from [enter.pollinations.ai](https://enter.pollinations.ai)) for higher Pollinations limits. The app needs no OpenAI account. Then start the app:
 
 ```powershell
-& .\.venv\Scripts\python.exe -m streamlit run app\main.py --server.address 127.0.0.1
+& .\.venv\Scripts\python.exe -m streamlit run streamlit_app.py --server.address 127.0.0.1
 ```
 
-Open the localhost URL printed by Streamlit.
+The Streamlit entry point is `streamlit_app.py` at the repository root; it imports and runs `app.main.main()`. Open the localhost URL printed by Streamlit.
 
 ### Deploy to Streamlit Community Cloud
 
-Set **Main file path** to `app/main.py` and choose Python 3.11 or newer. Under **Settings → Secrets**, add:
+Set **Main file path** to `streamlit_app.py` and choose Python 3.11 or newer. Under **Settings → Secrets**, add:
 
 ```toml
 HF_TOKEN = "hf_..."              # optional, recommended
@@ -31,12 +31,12 @@ POLLINATIONS_API_KEY = "sk_..."  # optional
 
 The app reads `HF_TOKEN` and `POLLINATIONS_API_KEY` from Streamlit secrets first, then from environment variables or the local `.env` file. Without `HF_TOKEN`, the app shows a notice and renders with Pollinations.ai.
 
-Each submission makes one text call to Pollinations.ai and two or three image calls:
+Each submission makes one text call to Pollinations.ai and three image calls:
 
 - **Fabric summary:** the app reads each swatch's main colors locally and builds a short text summary such as `fabric_1 = Royal blue velvet (navy blue, purple); fabric_2 = Gold zari organza (beige, peach)`. Labels are cut to 60 characters, so the request stays under 500 characters. Swatch photos are never sent to the text API, which is what caused the earlier HTTP 413 (Pollinations' free tier allows 16,000 characters).
-- **Styling:** the summary is sent as `Fabrics: … Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format.` to Pollinations' OpenAI-compatible endpoint, `https://text.pollinations.ai/openai/v1`, with the `openai` model. Replies are requested in JSON mode and validated by the app.
-- **Offline fallback:** if the text call fails for any reason (request too large, bad request, timeout, rate limit, or an invalid reply), the app uses three built-in house designs instead: an A-Line Embroidered Kurti Suit, a Festive Anarkali with Draped Dupatta, and a Contemporary Indo-Western Coord Set. Their image prompts use the fabric labels and each swatch's dominant color, so images are still generated.
-- **Images:** every look is rendered at the same time. Each outfit description is wrapped in a catalog prompt ("Editorial catalog photograph of an Indian woman wearing …, 85mm lens, photorealistic, 8k resolution."). With `HF_TOKEN`, the app sends `{"inputs": prompt}` (plus 832×1216 size and 4 steps) to `https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-schnell` with a 60-second timeout and one retry. If that host can't be reached (it no longer resolves for many networks), the same request goes to Hugging Face's current address, `https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell`. If there is no token, or Hugging Face fails for a look, that look is fetched from `https://image.pollinations.ai/prompt/{prompt}?width=832&height=1216&model=flux&nologo=true`. When Pollinations is busy (HTTP 402, 429, or 5xx, or a network error), the app waits (honoring `Retry-After`) and retries, one look at a time, up to four attempts. A final failure is shown on that look's card; the other looks still appear.
+- **Styling:** the summary is sent as `Fabrics: … Suggest 3 distinct Indian ethnic stitched outfits in valid JSON format. Return EXACTLY 3 concepts in a JSON object with key 'concepts'.` to Pollinations' OpenAI-compatible endpoint, `https://text.pollinations.ai/openai/v1`, with the `openai` model. Replies are requested in JSON mode. The app accepts the list under `concepts`, `outfits`, or `looks`, or a bare list, and checks each concept on its own, dropping any that is incomplete or doesn't place every fabric. It keeps the first three valid concepts and fills any missing slots with the house designs below, logging how many concepts were received.
+- **Offline fallback:** if the text call fails for any reason (request too large, bad request, timeout, rate limit, or no valid concepts at all), the app uses three built-in house designs instead: an A-Line Embroidered Kurti Suit, a Festive Anarkali with Draped Dupatta, and a Contemporary Indo-Western Coord Set. Their image prompts use the fabric labels and each swatch's dominant color, so images are still generated.
+- **Images:** every look is rendered at the same time. Each outfit description is wrapped in a catalog prompt ("Editorial catalog photograph of an Indian woman wearing …, 85mm lens, photorealistic, 8k resolution."). With `HF_TOKEN`, the app calls `AsyncInferenceClient(provider="auto").text_to_image(prompt, model="black-forest-labs/FLUX.1-schnell", width=832, height=1216)` from `huggingface_hub`, which routes the request to an available Inference Provider (the old `api-inference.huggingface.co` endpoint is shut down). If there is no token, or Hugging Face fails for a look (the exception type, HTTP status, and first 300 characters of the message are logged), that look is fetched from `https://image.pollinations.ai/prompt/{prompt}?width=832&height=1216&model=flux&nologo=true`. When Pollinations is busy (HTTP 402, 429, or 5xx, or a network error), the app waits (honoring `Retry-After`) and retries, one look at a time, up to four attempts. A final failure is shown on that look's card; the other looks still appear. Each rendered image is captioned with its provider (`huggingface` or `pollinations`).
 
 Both keys are sent only as `Authorization: Bearer` headers, never in a URL.
 
@@ -60,4 +60,4 @@ Every rendered look has a **Save for WhatsApp** button. It downloads a 1080×135
 & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests use synthetic swatches and mocked Pollinations and Hugging Face responses; no key, network, or charges are required. They confirm that styling is a single text-only call (no base64 images) in JSON mode, that renders go to Hugging Face concurrently at 832×1216 with the catalog prompt and fall back to the Pollinations image URL per look, that busy responses are retried until every look renders, that a network error fails only its own look, that fabric placement reaches each image prompt, that a missing `HF_TOKEN` shows a notice but still generates, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.
+The tests use synthetic swatches and mocked Pollinations and Hugging Face responses; no key, network, or charges are required. They confirm that styling is a single text-only call (no base64 images) in JSON mode, that stylist replies are accepted under `concepts`, `outfits`, `looks`, or a bare list and topped up or trimmed to three, that renders go to Hugging Face's `AsyncInferenceClient` concurrently at 832×1216 with the catalog prompt and fall back to the Pollinations image URL per look, that busy responses are retried until every look renders, that a network error fails only its own look, that fabric placement reaches each image prompt, that a missing `HF_TOKEN` shows a notice but still generates, and that the preset library and share card work. For a live check, upload two contrasting swatches with labels. Confirm that colors are described recognizably, each look assigns both fabrics sensibly, and the silhouettes are visibly distinct.

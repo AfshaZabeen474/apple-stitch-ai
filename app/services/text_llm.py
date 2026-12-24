@@ -1,30 +1,41 @@
 import json
-from typing import Any, TypeVar
+import re
+from typing import Any
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel
 
 from app.schemas import PipelineError
 
-T = TypeVar("T", bound=BaseModel)
+_FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 
 
 class TextServiceError(PipelineError):
     """Any failure of a Pollinations text call; the pipeline answers it with fallback concepts."""
 
 
-async def complete_json(
-    client: AsyncOpenAI, model: str, instructions: str, content: str | list[dict[str, Any]], schema: type[T]
-) -> T:
-    """Chat-completions call returning JSON validated against `schema`.
+def parse_json_reply(text: str) -> Any:
+    """Parse a JSON object or array from a model reply, tolerating code fences and surrounding prose."""
+    text = _FENCE.sub("", text.strip())
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
+    if starts:
+        start = min(starts)
+        end = text.rfind("}" if text[start] == "{" else "]")
+        if end > start:
+            return json.loads(text[start:end + 1])
+    raise ValueError("no JSON value in reply")
+
+
+async def complete_json(client: AsyncOpenAI, model: str, instructions: str, content: str) -> Any:
+    """Chat-completions call in JSON mode, returning the parsed JSON value (object or array).
 
     Pollinations' OpenAI-compatible endpoint supports JSON mode but not strict structured outputs,
-    so the schema goes in the system prompt and the reply is validated here.
+    so callers describe the expected shape in `instructions` and validate the result themselves.
     """
-    system = (
-        f"{instructions}\n\nReply with a single JSON object only, no prose or code fences, "
-        f"matching this JSON schema:\n{json.dumps(schema.model_json_schema())}"
-    )
+    system = f"{instructions}\n\nReply with JSON only, no prose or code fences."
     try:
         response = await client.chat.completions.create(
             model=model,
@@ -32,10 +43,9 @@ async def complete_json(
             response_format={"type": "json_object"},
         )
         text = (response.choices[0].message.content or "") if response.choices else ""
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end < start:
+        if not text.strip():
             raise TextServiceError("The AI service returned no usable response.")
-        return schema.model_validate_json(text[start:end + 1])
+        return parse_json_reply(text)
     except TextServiceError:
         raise
     except Exception as exc:
